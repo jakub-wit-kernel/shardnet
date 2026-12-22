@@ -399,6 +399,9 @@ int sn_conn_send(sn_conn *c, const void *data, size_t len)
 			STAT_ADD(w, read_pauses, 1);
 		}
 		conn_update_events(c);
+		/* epoll_ctl() failing closes the connection: report the loss. */
+		if (c->state == CONN_DEAD)
+			return -EPIPE;
 	}
 	return 0;
 }
