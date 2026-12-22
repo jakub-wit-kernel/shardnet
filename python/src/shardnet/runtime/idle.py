@@ -5,7 +5,7 @@ Every connection of a worker shares one idle timeout, so ordering
 connections by last activity is enough: the oldest one always expires
 first. An ``OrderedDict`` gives the same O(1) operations as the C
 intrusive list: :meth:`IdleList.touch` moves an entry to the tail, and
-:meth:`IdleList.pop_expired` pops from the head until it meets an entry
+:meth:`IdleList.expired` walks from the head until it meets an entry
 that has not expired yet. One timer per worker, armed for
 :meth:`IdleList.next_expiry`, replaces a timer per connection.
 """
@@ -68,18 +68,16 @@ class IdleList(Generic[K]):
         head = self.oldest()
         return None if head is None else head[1] + timeout
 
-    def pop_expired(self, now: float, timeout: float) -> list[K]:
-        """Remove and return every key idle for at least ``timeout``.
+    def expired(self, now: float, timeout: float) -> list[K]:
+        """Every key idle for at least ``timeout``, oldest first.
 
-        The cost is proportional to the number of expired keys, plus one
-        look at the first live one.
+        The keys stay in the list: closing a connection removes it through
+        the normal close path. The cost is proportional to the number of
+        expired keys, plus one look at the first live one.
         """
-        expired: list[K] = []
-        items = self._items
-        while items:
-            key, stamp = next(iter(items.items()))
+        out: list[K] = []
+        for key, stamp in self._items.items():
             if now - stamp < timeout:
                 break
-            del items[key]
-            expired.append(key)
-        return expired
+            out.append(key)
+        return out

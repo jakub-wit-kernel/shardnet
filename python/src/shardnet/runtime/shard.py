@@ -9,6 +9,7 @@ nothing here is locked.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -26,6 +27,10 @@ if TYPE_CHECKING:
 __all__ = ["Shard"]
 
 log = get_logger("runtime")
+
+# The sweep timer fires this much after the oldest connection expires, so
+# float rounding can never make it wake just early and spin.
+_SWEEP_SLACK = 0.001
 
 
 class Shard:
@@ -50,6 +55,8 @@ class Shard:
         self.draining = False
         """Set by a stopping worker: new connections are turned away."""
         self._next_id = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._timer: asyncio.TimerHandle | None = None
 
     def next_id(self) -> int:
         """Connection ids carry the worker index in the top 16 bits."""
@@ -71,6 +78,8 @@ class Shard:
     def register(self, conn: Connection) -> None:
         self.live.touch(conn, self.clock())
         self.stats.accepted += 1
+        if self._timer is None:
+            self._arm()
 
     def touch(self, conn: Connection) -> None:
         if conn in self.live:
@@ -86,6 +95,45 @@ class Shard:
         if self.live.remove(conn):
             self.stats.closed += 1
             self.stats.bytes_out += flushed
+
+    # ---- idle timeouts ------------------------------------------------------
+
+    def start_timers(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Begin sweeping idle connections on ``loop``."""
+        self._loop = loop
+        self._arm()
+
+    def stop_timers(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._loop = None
+
+    def sweep_idle(self, now: float) -> int:
+        """Close every connection idle for ``idle_timeout``; returns how many."""
+        timeout = self.config.idle_timeout
+        if timeout <= 0:
+            return 0
+        expired = self.live.expired(now, timeout)
+        for conn in expired:
+            self.stats.timeouts += 1
+            conn._destroy("idle timeout")
+        return len(expired)
+
+    def _arm(self) -> None:
+        """One timer per worker, set for the oldest connection's expiry."""
+        if self._loop is None or self.config.idle_timeout <= 0:
+            return
+        expiry = self.live.next_expiry(self.config.idle_timeout)
+        if expiry is None:
+            return  # register() re-arms when a connection arrives
+        delay = max(0.0, expiry - self.clock()) + _SWEEP_SLACK
+        self._timer = self._loop.call_later(delay, self._on_timer)
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        self.sweep_idle(self.clock())
+        self._arm()
 
     def snapshot(self) -> Stats:
         """Counters plus the gauges measured from live connections now."""

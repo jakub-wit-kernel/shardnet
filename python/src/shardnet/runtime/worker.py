@@ -108,6 +108,7 @@ class Worker:
         except BaseException:
             await self._close_sockets()
             raise
+        self.shard.start_timers(loop)
         log.debug("worker %d serving tcp=%d", self.index, self._tcp_port)
 
     async def stop(self, drain: float = 0.0) -> None:
@@ -118,6 +119,7 @@ class Worker:
         await self._close_sockets()
         for conn in list(self.shard.live):
             conn.abort()
+        self.shard.stop_timers()
         await self._wait_server_closed()
 
     def _new_connection(self) -> Connection:

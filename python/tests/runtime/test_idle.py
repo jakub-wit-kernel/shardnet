@@ -9,7 +9,7 @@ def test_empty_list() -> None:
     assert len(idle) == 0
     assert idle.oldest() is None
     assert idle.next_expiry(5.0) is None
-    assert idle.pop_expired(100.0, 1.0) == []
+    assert idle.expired(100.0, 1.0) == []
 
 
 def test_touch_orders_by_activity() -> None:
@@ -33,19 +33,21 @@ def test_next_expiry_follows_the_oldest_entry() -> None:
     assert idle.next_expiry(5.0) == 17.0
 
 
-def test_pop_expired_stops_at_first_live_entry() -> None:
+def test_expired_stops_at_first_live_entry() -> None:
     idle: IdleList[str] = IdleList()
     for i, key in enumerate("abcde"):
         idle.touch(key, float(i))
-    assert idle.pop_expired(now=6.0, timeout=4.0) == ["a", "b", "c"]
-    assert list(idle) == ["d", "e"]
-    assert idle.pop_expired(now=6.0, timeout=4.0) == []
+    assert idle.expired(now=6.0, timeout=4.0) == ["a", "b", "c"]
+    assert list(idle) == list("abcde")
+    for key in "abc":
+        idle.remove(key)
+    assert idle.expired(now=6.0, timeout=4.0) == []
 
 
 def test_expiry_is_inclusive_like_the_c_sweep() -> None:
     idle: IdleList[str] = IdleList()
     idle.touch("a", 1.0)
-    assert idle.pop_expired(now=2.0, timeout=1.0) == ["a"]
+    assert idle.expired(now=2.0, timeout=1.0) == ["a"]
 
 
 def test_remove_and_contains() -> None:
@@ -66,6 +68,5 @@ def test_touch_is_constant_time_for_many_entries() -> None:
         idle.touch(i, float(i))
     for i in range(0, n, 2):
         idle.touch(i, float(n + i))
-    expired = idle.pop_expired(now=float(n), timeout=1.0)
+    expired = idle.expired(now=float(n), timeout=1.0)
     assert expired == list(range(1, n, 2))
-    assert len(idle) == n // 2
