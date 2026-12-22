@@ -53,6 +53,7 @@ class Recorder:
         "_clock",
         "bytes",
         "codes",
+        "connects",
         "errors",
         "hist",
         "lost",
@@ -73,6 +74,7 @@ class Recorder:
         self.lost = 0
         self.errors = empty_errors()
         self.codes: dict[str, int] = {}
+        self.connects = 0
         self.measure_start_ns = 0
         self.measure_end_ns = 0
 
@@ -117,6 +119,11 @@ class Recorder:
         self.errors[kind.value] += 1
         self.series.record_error(now - self.measure_start_ns)
 
+    def record_connect(self) -> None:
+        """A connection was established; counted in every phase, since
+        reconnects during the warm-up also tell of a struggling server."""
+        self.connects += 1
+
     def record_lost(self, count: int = 1) -> None:
         if self.phase is Phase.MEASURE:
             self.lost += count
@@ -130,6 +137,7 @@ class Recorder:
             lost=self.lost,
             errors=dict(self.errors),
             codes=dict(self.codes),
+            connects=self.connects,
             hist=self.hist,
             series=self.series,
         )
@@ -141,6 +149,7 @@ class RecorderSnapshot:
     __slots__ = (
         "bytes",
         "codes",
+        "connects",
         "elapsed_s",
         "errors",
         "hist",
@@ -159,6 +168,7 @@ class RecorderSnapshot:
         lost: int = 0,
         errors: Mapping[str, int] | None = None,
         codes: Mapping[str, int] | None = None,
+        connects: int = 0,
         hist: Histogram | None = None,
         series: TimeSeries | None = None,
         last_error: str = "",
@@ -170,6 +180,7 @@ class RecorderSnapshot:
         self.lost = lost
         self.errors = empty_errors() | dict(errors or {})
         self.codes = dict(codes or {})
+        self.connects = connects
         self.hist = Histogram()
         if hist is not None:
             self.hist.merge(hist)
@@ -187,6 +198,7 @@ class RecorderSnapshot:
         self.requests += other.requests
         self.bytes += other.bytes
         self.lost += other.lost
+        self.connects += other.connects
         for k, v in other.errors.items():
             self.errors[k] = self.errors.get(k, 0) + v
         for k, v in other.codes.items():
@@ -203,6 +215,7 @@ class RecorderSnapshot:
             "lost": self.lost,
             "errors": dict(self.errors),
             "codes": dict(self.codes),
+            "connects": self.connects,
             "hist": self.hist.to_dict(),
             "series": self.series.to_dict(),
             "last_error": self.last_error,
@@ -218,6 +231,7 @@ class RecorderSnapshot:
                 lost=int(data.get("lost", 0)),
                 errors={str(k): int(v) for k, v in data.get("errors", {}).items()},
                 codes={str(k): int(v) for k, v in data.get("codes", {}).items()},
+                connects=int(data.get("connects", 0)),
                 hist=Histogram.from_dict(data.get("hist", {})),
                 series=TimeSeries.from_dict(data.get("series", [])),
                 last_error=str(data.get("last_error", "")),

@@ -25,6 +25,7 @@ async def test_closed_loop_keeps_depth_requests_in_flight() -> None:
     assert snap.codes == {"ok": snap.requests}
     assert 0.19 < snap.elapsed_s < 0.4
     assert srv.accepted == 2
+    assert snap.connects == 2
     assert snap.hist.total == snap.requests
 
 
@@ -49,6 +50,7 @@ async def test_reconnects_after_the_server_closes() -> None:
     async with servers.Server(servers.echo_then_close(32 * 10)) as srv:
         snap = await Engine(workload(srv.port, depth=1)).run()
     assert srv.accepted > 2
+    assert snap.connects == srv.accepted
     assert snap.requests > 10
 
 

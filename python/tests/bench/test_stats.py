@@ -136,3 +136,16 @@ def test_merge_keeps_the_first_error_message() -> None:
     a.merge(RecorderSnapshot(last_error="other"))
     assert a.last_error == "connect: refused"
     assert RecorderSnapshot.from_dict(a.to_dict()).last_error == "connect: refused"
+
+
+def test_connects_count_in_every_phase_and_merge() -> None:
+    rec = Recorder(FakeClock())
+    rec.record_connect()
+    rec.start_measuring(0)
+    rec.record_connect()
+    rec.finish(1)
+    rec.record_connect()
+    snap = rec.snapshot()
+    assert snap.connects == 3
+    snap.merge(RecorderSnapshot(connects=2))
+    assert RecorderSnapshot.from_dict(snap.to_dict()).connects == 5

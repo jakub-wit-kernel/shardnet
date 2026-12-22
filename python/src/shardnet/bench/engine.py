@@ -163,6 +163,7 @@ class Engine:
         self.recorder.record_error(ErrorKind.CONNECT)
 
     def on_connected(self, conn: Conn) -> None:
+        self.recorder.record_connect()
         self.on_capacity(conn, self.workload.effective_depth)
 
     def on_capacity(self, conn: Conn, freed: int) -> None:

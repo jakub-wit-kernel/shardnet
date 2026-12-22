@@ -152,3 +152,11 @@ def test_markdown_series_table() -> None:
     assert "**r1**, per second:" in out
     assert "| second | req/s | MB/s | p50 µs | p99 µs | errors |" in out
     assert "| 2 | 300 | " in out
+
+
+def test_text_reports_reconnects_only_when_there_were_any() -> None:
+    r = make_result(conns=4)
+    r.stats.connects = 4
+    assert "reconnects" not in render_text(r)
+    r.stats.connects = 10
+    assert "  reconnects 6" in render_text(r)

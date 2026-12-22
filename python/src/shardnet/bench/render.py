@@ -69,6 +69,8 @@ def render_text(
         lines.append(f"    by kind  {detail}")
     if st.last_error:
         lines.append(f"    last     {st.last_error}")
+    if st.connects > w.conns:
+        lines.append(f"  reconnects {st.connects - w.conns}")
     if w.proto not in ("tcp", "udp") and st.codes:
         lines.append(f"  replies    {_codes_line(st.codes)}")
     if chart:
@@ -119,6 +121,7 @@ CSV_COLUMNS = (
     "mean_us",
     "errors",
     "lost",
+    "connects",
     *(k.value for k in ErrorKind),
 )
 
@@ -151,6 +154,7 @@ def render_csv(results: Sequence[RunResult]) -> str:
                 f"{m['mean_us']:.1f}",
                 r.stats.error_total,
                 r.stats.lost,
+                r.stats.connects,
                 *(r.stats.errors.get(k.value, 0) for k in ErrorKind),
             ]
         )
