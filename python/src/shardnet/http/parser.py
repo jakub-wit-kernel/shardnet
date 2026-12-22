@@ -24,7 +24,7 @@ import enum
 import re
 from dataclasses import dataclass, field
 
-from .errors import ParseError, VersionNotSupportedError
+from .errors import ParseError, UnsupportedError, VersionNotSupportedError
 from .headers import Headers
 
 __all__ = [
@@ -251,9 +251,13 @@ class RequestParser:
             if len(hosts) != 1:
                 raise ParseError("an HTTP/1.1 request needs exactly one Host")
         if "transfer-encoding" in headers:
-            head.chunked = headers.get_list("transfer-encoding") == ["chunked"]
+            if head.version < (1, 1):
+                raise ParseError("Transfer-Encoding in an HTTP/1.0 request")
+            if "content-length" in headers:
+                raise ParseError("both Transfer-Encoding and Content-Length")
+            head.chunked = _is_chunked(headers)
             if not head.chunked:
-                raise ParseError("unsupported Transfer-Encoding")
+                raise ParseError("request body length cannot be determined")
             self._state = _State.CHUNK_SIZE
             return head
         head.content_length = _content_length(headers)
@@ -281,12 +285,39 @@ def _parse_version(raw: bytes) -> tuple[int, int]:
 
 
 def _content_length(headers: Headers) -> int | None:
-    values = headers.getall("content-length")
+    """The single Content-Length value, accepting identical repeats.
+
+    RFC 9110 lets a recipient collapse ``Content-Length: 5, 5``; differing
+    values are the classic request-smuggling vector and are rejected.
+    """
+    values = {
+        v.strip() for raw in headers.getall("content-length") for v in raw.split(",")
+    }
     if not values:
         return None
     if len(values) > 1:
-        raise ParseError("repeated Content-Length")
-    text = values[0]
+        raise ParseError("conflicting Content-Length values")
+    text = values.pop()
     if not text.isascii() or not text.isdigit() or len(text) > 18:
         raise ParseError("invalid Content-Length")
     return int(text)
+
+
+def _is_chunked(headers: Headers) -> bool:
+    """Whether Transfer-Encoding ends in chunked; raise for codings we lack.
+
+    Only a lone ``chunked`` is decoded. A list that does not end in
+    ``chunked`` leaves the length undetermined (the caller decides what
+    that means), anything else names a coding this parser does not
+    implement.
+    """
+    codings = headers.get_list("transfer-encoding")
+    if not codings or codings.count("chunked") > 1:
+        raise ParseError("invalid Transfer-Encoding")
+    if "chunked" in codings and codings[-1] != "chunked":
+        raise ParseError("chunked is not the final transfer coding")
+    if codings[-1] != "chunked":
+        return False
+    if len(codings) > 1:
+        raise UnsupportedError(f"unsupported transfer coding {codings[0]!r}")
+    return True
