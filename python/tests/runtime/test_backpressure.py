@@ -1,11 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import asyncio
+import os
+
 from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.connection import Connection, State
 from shardnet.runtime.shard import Shard
 
 from .fakes import FakeTransport, RecordingHandler
+from .netutil import (
+    SmallSendBuffer,
+    connect,
+    eventually,
+    read_until_eof,
+    running_worker,
+)
 
 
 def make(limit: int) -> tuple[Shard, Connection, FakeTransport]:
@@ -84,3 +94,35 @@ def test_resume_does_not_restart_reading_on_a_closing_connection() -> None:
     assert not t.reading
     t.drain()
     assert conn.state is State.DEAD
+
+
+async def test_peer_that_does_not_read_cannot_grow_server_memory() -> None:
+    limit, chunk = 64 * 1024, 16 * 1024
+    async with running_worker(
+        SmallSendBuffer(), max_pending_out=limit, read_chunk=chunk
+    ) as w:
+        reader, writer = await connect(w.tcp_port, rcvbuf=4096)
+        payload = os.urandom(4 << 20)
+        peak = 0
+
+        async def push() -> None:
+            nonlocal peak
+            for off in range(0, len(payload), 64 * 1024):
+                writer.write(payload[off : off + 64 * 1024])
+                await writer.drain()
+                peak = max(peak, w.stats().pending_out)
+            writer.write_eof()
+
+        pusher = asyncio.create_task(push())
+        await eventually(lambda: w.stats().read_pauses >= 1, what="pause")
+        # Reading is paused, so the client's writes back up behind it.
+        # Sample the server while it is stuck, then start reading.
+        for _ in range(20):
+            await asyncio.sleep(0.005)
+            peak = max(peak, w.stats().pending_out)
+        echoed = await read_until_eof(reader, within=20)
+        await pusher
+        writer.close()
+        assert echoed == payload
+        assert 0 < peak <= limit + chunk
+        assert w.stats().read_pauses >= 1
