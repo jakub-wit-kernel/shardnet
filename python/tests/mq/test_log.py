@@ -141,3 +141,88 @@ def test_delete_removes_directory(tmp_path: Path) -> None:
     plog.append(make_batch(b"a"))
     plog.delete()
     assert not directory.exists()
+
+
+class FakeClock:
+    def __init__(self, now: int = 0) -> None:
+        self.now = now
+
+    def __call__(self) -> int:
+        return self.now
+
+
+def test_rolls_segments_by_age(tmp_path: Path) -> None:
+    clock = FakeClock(10_000)
+    cfg = SMALL.with_overrides({"segment_age": "5s"})
+    plog = PartitionLog.open(tmp_path, cfg, clock=clock)
+    plog.append(make_batch(b"a", ts=0))
+    clock.now = 14_999
+    plog.append(make_batch(b"b", ts=0))
+    assert len(plog.segments) == 1
+    clock.now = 15_000
+    plog.append(make_batch(b"c", ts=0))
+    assert [s.base_offset for s in plog.segments] == [0, 2]
+    clock.now = 19_999
+    plog.append(make_batch(b"d", ts=0))
+    assert len(plog.segments) == 2
+    plog.close()
+    clock.now = 30_000
+    again = PartitionLog.open(tmp_path, cfg, clock=clock)
+    clock.now = 34_999
+    again.append(make_batch(b"e", ts=0))
+    assert len(again.segments) == 2
+    clock.now = 35_000
+    again.append(make_batch(b"f", ts=0))
+    assert len(again.segments) == 3
+    again.close()
+
+
+def test_size_retention_keeps_at_least_the_limit(tmp_path: Path) -> None:
+    cfg = SMALL.with_overrides({"retention_bytes": "2KiB", "retention_age": "none"})
+    plog = PartitionLog.open(tmp_path, cfg)
+    for i in range(60):
+        plog.append(make_batch(str(i).encode() * 30))
+    before = len(plog.segments)
+    deleted = plog.apply_retention()
+    assert deleted > 0
+    assert len(plog.segments) == before - deleted
+    assert plog.size >= 2048
+    assert plog.size - plog.segments[0].size < 2048
+    assert plog.log_start_offset == plog.segments[0].base_offset > 0
+    with pytest.raises(MQError):
+        plog.read(0, 100)
+    assert all_values(plog, plog.log_start_offset)[-1][0] == 59
+    assert plog.apply_retention() == 0
+    plog.close()
+
+
+def test_age_retention_deletes_old_segments_but_not_the_active(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock(0)
+    cfg = SMALL.with_overrides({"retention_age": "60s"})
+    plog = PartitionLog.open(tmp_path, cfg, clock=clock)
+    for i in range(30):
+        plog.append(make_batch(str(i).encode() * 30, ts=i * 1000))
+    clock.now = 60_000 + plog.segments[1].max_timestamp
+    deleted = plog.apply_retention()
+    assert deleted == 2
+    clock.now = 10**9
+    plog.apply_retention()
+    assert len(plog.segments) == 1
+    assert plog.log_start_offset == plog.active.base_offset
+    plog.close()
+
+
+def test_retention_survives_reopen(tmp_path: Path) -> None:
+    cfg = SMALL.with_overrides({"retention_bytes": "1KiB"})
+    plog = PartitionLog.open(tmp_path, cfg)
+    for i in range(40):
+        plog.append(make_batch(str(i).encode() * 30))
+    plog.apply_retention()
+    start = plog.log_start_offset
+    plog.close()
+    again = PartitionLog.open(tmp_path, cfg)
+    assert again.log_start_offset == start
+    assert again.log_end_offset == 40
+    again.close()

@@ -60,6 +60,11 @@ class PartitionLog:
         self.segments = segments
         self.clock = clock
         self.high_watermark = self.log_end_offset
+        # Segment age counts on the broker's clock from the first append
+        # (or from opening, for data found on disk), not from record
+        # timestamps, so a producer with a skewed clock cannot force a
+        # roll on every batch.
+        self._active_since: int | None = None if self.active.empty else clock()
 
     @classmethod
     def open(
@@ -126,6 +131,8 @@ class PartitionLog:
         if self._should_roll(header.size):
             self.roll()
         base = self.log_end_offset
+        if self.active.empty:
+            self._active_since = self.clock()
         self.active.append(
             with_base_offset(batch, base), replace(header, base_offset=base)
         )
@@ -136,7 +143,47 @@ class PartitionLog:
         active = self.active
         if active.empty:
             return False
-        return active.size + incoming > self.config.segment_bytes
+        if active.size + incoming > self.config.segment_bytes:
+            return True
+        age = self.config.segment_ms
+        since = self._active_since
+        return age is not None and since is not None and self.clock() - since >= age
+
+    def apply_retention(self) -> int:
+        """Delete whole old segments beyond the size or age limits.
+
+        Size retention keeps at least ``retention_bytes``: a segment goes
+        only if the log is still that large without it. Age retention
+        drops a segment once its newest record is older than
+        ``retention_age``. The active segment is never deleted, and
+        neither is data consumers cannot see yet. Returns the number of
+        segments deleted.
+        """
+        limit_bytes = self.config.retention_bytes
+        limit_ms = self.config.retention_ms
+        now = self.clock()
+        total = self.size
+        deleted = 0
+        while len(self.segments) > 1:
+            oldest = self.segments[0]
+            if oldest.next_offset > self.high_watermark:
+                break
+            too_big = limit_bytes is not None and total - oldest.size >= limit_bytes
+            too_old = limit_ms is not None and now - oldest.max_timestamp >= limit_ms
+            if not (too_big or too_old or oldest.empty):
+                break
+            total -= oldest.size
+            self.segments.pop(0)
+            oldest.delete()
+            deleted += 1
+        if deleted:
+            log.info(
+                "%s: retention deleted %d segment(s), log now starts at %d",
+                self.directory,
+                deleted,
+                self.log_start_offset,
+            )
+        return deleted
 
     def roll(self) -> Segment:
         """Start a new active segment at the log end offset."""
