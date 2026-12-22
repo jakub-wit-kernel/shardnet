@@ -3,8 +3,9 @@
 
 ``shardnet dns serve`` answers authoritatively for ``--zone`` files and
 forwards other recursive queries to ``--forward`` upstreams. Once both
-UDP and TCP listen it prints ``listening dns=<port>``; SIGINT or SIGTERM
-drain it.
+UDP and TCP listen it prints ``listening dns=<port>``; SIGHUP reloads
+the zone files (keeping the old data if the new files are broken), and
+SIGINT or SIGTERM drain it.
 
 ``shardnet dns query`` takes dig's argument style, so muscle memory
 works::
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ipaddress
+import signal
 import sys
 import time
 from collections.abc import Sequence
@@ -184,10 +186,26 @@ def _serve_config(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> Dn
 
 
 async def _serve(service: DnsService, drain: float) -> None:
+    loop = asyncio.get_running_loop()
+    reloads: set[asyncio.Task[bool]] = set()
+
+    def reload() -> None:
+        task = loop.create_task(service.reload())
+        reloads.add(task)
+        task.add_done_callback(reloads.discard)
+
     def ready() -> None:
+        # Installed only once serving: a SIGHUP before then has nothing
+        # to reload and keeps its default meaning.
+        loop.add_signal_handler(signal.SIGHUP, reload)
         print(f"listening dns={service.port}", flush=True)
 
-    await run_service(service, drain=drain, on_ready=ready)
+    try:
+        await run_service(service, drain=drain, on_ready=ready)
+    finally:
+        loop.remove_signal_handler(signal.SIGHUP)
+        for task in reloads:
+            task.cancel()
 
 
 def _run_serve(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:

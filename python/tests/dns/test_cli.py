@@ -21,6 +21,8 @@ from shardnet.dns.transport import Server, new_query_id, tcp_exchange, udp_excha
 from shardnet.dns.zone import Zone
 from shardnet.dns.zonefile import parse_zone_text
 
+from .fakes import FakeUpstream, answer
+
 ZONE = """\
 $ORIGIN example.com.
 $TTL 300
@@ -194,8 +196,6 @@ async def test_serve_answers_and_drains_on_sigterm(zone_file: Path) -> None:
 
 
 async def test_serve_forwards_with_cache(zone_file: Path) -> None:
-    from .fakes import FakeUpstream, answer
-
     async with FakeUpstream(answer("www.example.org. 60 IN A 192.0.2.80")) as up:
         server = await ServeProcess.start(
             "--zone", f"example.com={zone_file}", "--forward", f"127.0.0.1:{up.port}",
@@ -224,3 +224,41 @@ async def test_serve_needs_zones_or_upstreams() -> None:
     code, _, err = await run_cli("serve", "--port", "0")
     assert code == 2
     assert "--zone or --forward" in err
+
+
+async def wait_for_address(server: ServeProcess, address: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10
+    while True:
+        resp = await server.ask("www.example.com.")
+        if resp.answer and resp.answer[0].rdata.to_text() == address:
+            return
+        assert loop.time() < deadline, "reload did not take effect"
+        await asyncio.sleep(0.02)
+
+
+def rewrite(path: Path, text: str) -> None:
+    path.write_text(text)
+
+
+async def wait_for_log(server: ServeProcess, text: str) -> None:
+    assert server.proc.stderr is not None
+    async with asyncio.timeout(10):
+        while text not in (await server.proc.stderr.readline()).decode():
+            pass
+
+
+async def test_sighup_reloads_zones(zone_file: Path) -> None:
+    server = await ServeProcess.start("--zone", str(zone_file))
+    try:
+        rewrite(zone_file, ZONE.replace("192.0.2.1\n", "192.0.2.111\n"))
+        server.proc.send_signal(signal.SIGHUP)
+        await wait_for_address(server, "192.0.2.111")
+        # A broken edit is rejected and the previous data keeps answering.
+        rewrite(zone_file, "garbage (\n")
+        server.proc.send_signal(signal.SIGHUP)
+        await wait_for_log(server, "zone reload failed")
+        resp = await server.ask("www.example.com.")
+        assert resp.answer[0].rdata.to_text() == "192.0.2.111"
+    finally:
+        assert await server.stop() == 0
