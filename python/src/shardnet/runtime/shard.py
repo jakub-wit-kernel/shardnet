@@ -57,6 +57,7 @@ class Shard:
         self._next_id = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._timer: asyncio.TimerHandle | None = None
+        self._empty: asyncio.Event | None = None
 
     def next_id(self) -> int:
         """Connection ids carry the worker index in the top 16 bits."""
@@ -95,6 +96,23 @@ class Shard:
         if self.live.remove(conn):
             self.stats.closed += 1
             self.stats.bytes_out += flushed
+            if not self.live and self._empty is not None:
+                self._empty.set()
+
+    async def wait_empty(self) -> None:
+        """Wait until no connection is left."""
+        if not self.live:
+            return
+        if self._empty is None or self._empty.is_set():
+            self._empty = asyncio.Event()
+        await self._empty.wait()
+
+    def force_close_all(self, why: str) -> int:
+        """Close every connection now, dropping queued output."""
+        conns = list(self.live)
+        for conn in conns:
+            conn._destroy(why)
+        return len(conns)
 
     # ---- idle timeouts ------------------------------------------------------
 

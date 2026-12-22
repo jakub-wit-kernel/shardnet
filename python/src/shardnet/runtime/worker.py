@@ -67,7 +67,7 @@ class Worker:
         self._server: asyncio.Server | None = None
         self._udp: DatagramEndpoint | None = None
         self._started = False
-        self._stopped = False
+        self._stopping: asyncio.Future[None] | None = None
 
     def __repr__(self) -> str:
         return f"<Worker {self.index} tcp={self._tcp_port} udp={self._udp_port}>"
@@ -121,14 +121,32 @@ class Worker:
         )
 
     async def stop(self, drain: float = 0.0) -> None:
-        """Stop accepting and close every connection. Idempotent."""
-        if self._stopped:
-            return
-        self._stopped = True
+        """Graceful stop, like ``sn_server_stop``.
+
+        Stop accepting (connections still in this worker's accept queue
+        are reset), close the UDP socket, then close every connection
+        after its queued output is flushed. Whatever is still open after
+        ``drain`` seconds is closed forcibly. Idempotent; concurrent
+        callers all wait for the same stop.
+        """
+        if self._stopping is None:
+            self._stopping = asyncio.ensure_future(self._stop(max(0.0, drain)))
+        await asyncio.shield(self._stopping)
+
+    async def _stop(self, drain: float) -> None:
+        shard = self.shard
+        shard.draining = True
         await self._close_sockets()
-        for conn in list(self.shard.live):
-            conn.abort()
-        self.shard.stop_timers()
+        for conn in list(shard.live):
+            conn.close()
+        if shard.live:
+            log.info("draining: %d connections left", len(shard.live))
+            try:
+                await asyncio.wait_for(shard.wait_empty(), drain)
+            except TimeoutError:
+                n = shard.force_close_all("drain timeout")
+                log.warning("drain timeout: forcing %d connections closed", n)
+        shard.stop_timers()
         await self._wait_server_closed()
 
     async def _start_tcp(self, loop: asyncio.AbstractEventLoop) -> None:

@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
 from shardnet.runtime.config import RuntimeConfig
+from shardnet.runtime.connection import Connection
 from shardnet.runtime.handler import Handler
 from shardnet.runtime.worker import Worker
+
+from .fakes import RecordingHandler
 
 HOST = "127.0.0.1"
 
@@ -70,8 +74,36 @@ async def udp_client(port: int) -> UdpClient:
     return client
 
 
-async def connect(port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    return await asyncio.open_connection(HOST, port)
+async def connect(
+    port: int, *, rcvbuf: int | None = None
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Connect to the server; ``rcvbuf`` shrinks the receive window."""
+    if rcvbuf is None:
+        return await asyncio.open_connection(HOST, port)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # Set before connecting: it fixes the advertised window and turns
+        # off autotuning, so a client that stops reading fills up fast.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, (HOST, port))
+    except BaseException:
+        sock.close()
+        raise
+    return await asyncio.open_connection(sock=sock)
+
+
+class SmallSendBuffer(RecordingHandler):
+    """Echo handler that shrinks each socket's kernel send buffer.
+
+    Loopback otherwise absorbs megabytes before asyncio has to queue any
+    output, which makes backpressure slow and costly to provoke.
+    """
+
+    def on_open(self, conn: Connection) -> None:
+        super().on_open(conn)
+        sock = conn.get_extra_info("socket")
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
 
 
 async def echo_once(port: int, payload: bytes) -> bytes:

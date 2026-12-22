@@ -119,6 +119,12 @@ class Connection(asyncio.BufferedProtocol):
         """Every byte handed to :meth:`send` so far."""
         return self._queued
 
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        """Transport details: ``"socket"``, ``"sockname"``, ``"peername"``..."""
+        if self._transport is None:
+            return default
+        return self._transport.get_extra_info(name, default)
+
     def send(self, data: bytes | bytearray | memoryview) -> None:
         """Queue ``data``; the kernel gets it directly when nothing is queued.
 
