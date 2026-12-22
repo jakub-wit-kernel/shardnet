@@ -171,6 +171,10 @@ class Connection(asyncio.BufferedProtocol):
         if not isinstance(transport, asyncio.Transport):
             raise TypeError("Connection needs a stream transport")
         shard = self._shard
+        if not shard.admit():
+            self._state = State.DEAD
+            transport.abort()
+            return
         self._transport = transport
         # Backpressure with hysteresis, as in the C engine: stop reading
         # once more than max_pending_out is queued, resume at half.

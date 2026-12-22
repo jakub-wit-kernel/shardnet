@@ -47,12 +47,26 @@ class Shard:
         self.live: IdleList[Connection] = IdleList()
         # Every read lands here; only unconsumed bytes are ever copied.
         self.scratch = memoryview(bytearray(config.read_chunk))
+        self.draining = False
+        """Set by a stopping worker: new connections are turned away."""
         self._next_id = 0
 
     def next_id(self) -> int:
         """Connection ids carry the worker index in the top 16 bits."""
         self._next_id += 1
         return (self.index << 48) | self._next_id
+
+    def admit(self) -> bool:
+        """Whether a just-accepted connection may stay; counts rejections.
+
+        asyncio has already accepted the socket, as the C engine does on
+        purpose: leaving it queued would not reduce the work, and the peer
+        learns at once that it was turned away.
+        """
+        if self.draining or len(self.live) >= self.config.max_conns_per_worker:
+            self.stats.rejected += 1
+            return False
+        return True
 
     def register(self, conn: Connection) -> None:
         self.live.touch(conn, self.clock())
