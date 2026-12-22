@@ -314,9 +314,16 @@ class GatewayState:
                 yield group, ep
 
     def status(self, now: float) -> dict[str, Any]:
+        """A JSON-ready snapshot: routes, upstreams, endpoints and pools."""
+        upstreams = []
+        for group in self.upstreams.values():
+            entry = group.status(now)
+            for ep, ep_status in zip(group.endpoints, entry["endpoints"], strict=True):
+                ep_status["connections"] = self.pools[ep.key].status()
+            upstreams.append(entry)
         return {
             "generation": self.generation,
             "loaded_at": self.loaded_at,
             "routes": [route.status() for route in self.routes],
-            "upstreams": [group.status(now) for group in self.upstreams.values()],
+            "upstreams": upstreams,
         }

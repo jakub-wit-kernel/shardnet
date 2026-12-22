@@ -108,6 +108,8 @@ def test_status_lists_routes_and_upstreams() -> None:
     assert web["available"] == 2
     assert web["circuit_breaker"]["state"] == "closed"
     assert status["upstreams"][1]["circuit_breaker"] is None
+    connections = web["endpoints"][0]["connections"]
+    assert connections == {"idle": 0, "active": 0, "opened": 0, "reused": 0}
 
 
 def test_ejections_are_reported_with_the_upstream_name() -> None:

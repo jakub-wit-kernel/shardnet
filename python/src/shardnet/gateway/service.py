@@ -4,10 +4,12 @@
 :class:`GatewayService` implements the
 :class:`~shardnet.common.lifecycle.Service` protocol. ``start()`` binds
 one :mod:`shardnet.http` server per configured listener, all running
-the same :class:`~.proxy.Proxy`, and starts the active health checks
-and a housekeeping task that closes expired idle upstream connections.
-``stop(drain)`` stops accepting, lets requests in flight finish for up
-to ``drain`` seconds, then closes every upstream connection.
+the same :class:`~.proxy.Proxy`, plus the admin API (:mod:`.admin`) on
+its own port, and starts the active health checks and a housekeeping
+task that closes expired idle upstream connections. ``stop(drain)``
+stops accepting, lets requests in flight finish for up to ``drain``
+seconds, then closes every upstream connection. The admin API stays up
+until the listeners have drained so ``/healthz`` can report it.
 
 Reloading (:meth:`GatewayService.reload`) builds a complete new
 :class:`~.state.GatewayState` from the config file first; only if that
@@ -37,6 +39,7 @@ from shardnet.common.log import get_logger
 from shardnet.common.netutil import parse_address
 from shardnet.http.httpd import HttpServer
 
+from .admin import admin_router
 from .config import GatewayConfig, load_config
 from .health import HealthChecker
 from .metrics import GatewayMetrics
@@ -74,7 +77,7 @@ class GatewayService:
         reload_on_sighup: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._clock = clock
+        self.clock = clock
         self.config_path = config_path
         self.reload_on_sighup = reload_on_sighup
         self._sighup = False
@@ -88,6 +91,13 @@ class GatewayService:
             HttpServer(self.proxy, *_bind_address(lc.address), config=server_config(lc))
             for lc in config.listeners
         ]
+        self.admin = (
+            HttpServer(admin_router(self), *_bind_address(config.admin.address))
+            if config.admin.enabled
+            else None
+        )
+        self.draining = False
+        self._ports: list[int] = []
         self.metrics.watch(self.current, self.connections, clock)
         self._checker: HealthChecker | None = None
         self._housekeeping: asyncio.Task[None] | None = None
@@ -101,7 +111,7 @@ class GatewayService:
         return GatewayState(
             config,
             generation=generation,
-            clock=self._clock,
+            clock=self.clock,
             on_eject=self.metrics.ejected,
             previous=previous,
         )
@@ -112,8 +122,19 @@ class GatewayService:
 
     @property
     def ports(self) -> list[int]:
-        """The bound port of every listener, in config order."""
-        return [server.port for server in self.listeners]
+        """The bound port of every listener, in config order.
+
+        Remembered at start so ``/status`` can still answer while the
+        listeners are already closed during a drain.
+        """
+        if not self._ports:
+            raise RuntimeError("the gateway is not running")
+        return list(self._ports)
+
+    @property
+    def admin_port(self) -> int | None:
+        """The admin API's bound port, or None when it is disabled."""
+        return None if self.admin is None else self.admin.port
 
     def connections(self) -> int:
         """Open client connections across all listeners."""
@@ -121,15 +142,17 @@ class GatewayService:
 
     async def start(self) -> None:
         started: list[HttpServer] = []
+        servers = [*self.listeners, *([self.admin] if self.admin else [])]
         try:
-            for server in self.listeners:
+            for server in servers:
                 await server.start()
                 started.append(server)
         except BaseException:
             for server in started:
                 await server.stop(0.0)
             raise
-        self._checker = HealthChecker(self._state, clock=self._clock)
+        self._ports = [server.port for server in self.listeners]
+        self._checker = HealthChecker(self._state, clock=self.clock)
         self._checker.start()
         loop = asyncio.get_running_loop()
         self._housekeeping = loop.create_task(self._sweep())
@@ -142,8 +165,9 @@ class GatewayService:
                 # admin API's /reload still works.
                 log.warning("SIGHUP reload is not available here")
         log.info(
-            "gateway listening on %s",
+            "gateway listening on %s, admin on %s",
             ", ".join(str(port) for port in self.ports),
+            self.admin_port,
         )
 
     def _on_sighup(self) -> None:
@@ -153,6 +177,7 @@ class GatewayService:
         task.add_done_callback(self._reloads.discard)
 
     async def stop(self, drain: float) -> None:
+        self.draining = True
         if self._sighup:
             asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
             self._sighup = False
@@ -161,6 +186,8 @@ class GatewayService:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await asyncio.gather(*(server.stop(drain) for server in self.listeners))
+        if self.admin is not None:
+            await self.admin.stop(1.0)
         if self._checker is not None:
             await self._checker.stop()
             self._checker = None
@@ -192,7 +219,7 @@ class GatewayService:
             self._state = new
             if self._checker is not None:
                 await self._checker.stop()
-                self._checker = HealthChecker(new, clock=self._clock)
+                self._checker = HealthChecker(new, clock=self.clock)
                 self._checker.start()
             retired = old.retire(new)
             self.metrics.reloads.labels("ok").inc()
@@ -211,7 +238,10 @@ class GatewayService:
 
     def _apply_listeners(self, config: GatewayConfig) -> None:
         """New listener settings for new connections; addresses stay put."""
-        current = [lc.address for lc in self._state.config.listeners]
+        old = self._state.config
+        if old.admin != config.admin:
+            log.warning("admin settings changed; restart the gateway to apply")
+        current = [lc.address for lc in old.listeners]
         wanted = [lc.address for lc in config.listeners]
         if current != wanted:
             log.warning("listener addresses changed; restart the gateway to apply")
