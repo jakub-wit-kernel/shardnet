@@ -296,8 +296,13 @@ static void *client_thread(void *arg)
 
 		inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
 		fds[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-		if (connect(fds[i], (struct sockaddr *)&a, sizeof(a)) < 0) {
+		if (fds[i] < 0 ||
+		    connect(fds[i], (struct sockaddr *)&a, sizeof(a)) < 0) {
+			/* Runs on a client thread: report, do not KT_FAIL. */
 			j->err = -100;
+			for (int k = 0; k <= i; k++)
+				if (fds[k] >= 0)
+					close(fds[k]);
 			return NULL;
 		}
 	}
@@ -361,6 +366,7 @@ KT_TEST(backpressure_pauses_reading_and_bounds_memory)
 	struct sockaddr_in a = { .sin_family = AF_INET,
 				 .sin_port = htons((uint16_t)sn_server_tcp_port(s)) };
 
+	KT_OK(fd);
 	inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
 	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
 	KT_OK(connect(fd, (struct sockaddr *)&a, sizeof(a)));
@@ -609,6 +615,7 @@ KT_TEST(drain_deadline_forces_stuck_connections_closed)
 	struct sockaddr_in a = { .sin_family = AF_INET,
 				 .sin_port = htons((uint16_t)sn_server_tcp_port(s)) };
 
+	KT_OK(fd);
 	inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
 	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
 	KT_OK(connect(fd, (struct sockaddr *)&a, sizeof(a)));
@@ -638,6 +645,7 @@ static int udp_client(int port, struct sockaddr_in *dst)
 	struct timeval tv = { 0, 300000 };
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 
+	KT_OK(fd);
 	memset(dst, 0, sizeof(*dst));
 	dst->sin_family = AF_INET;
 	dst->sin_port = htons((uint16_t)port);
@@ -745,6 +753,7 @@ KT_TEST(port_conflict_reports_error)
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	struct sockaddr_in a = { .sin_family = AF_INET };
 
+	KT_OK(fd);
 	inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
 	KT_OK(bind(fd, (struct sockaddr *)&a, sizeof(a)));
 	socklen_t al = sizeof(a);
