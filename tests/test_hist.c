@@ -108,6 +108,29 @@ KT_TEST(empty_histogram)
 	KT_ASSERT(sn_hist_mean(&h) == 0.0);
 }
 
+/* Nearest-rank: the smallest value with at least p% of samples at or below. */
+KT_TEST(percentile_uses_nearest_rank)
+{
+	static sn_hist h;
+
+	sn_hist_init(&h);
+	for (uint64_t v = 1; v <= 3; v++)
+		sn_hist_record(&h, v);
+	KT_EQ(sn_hist_percentile(&h, 50), 2);
+	KT_EQ(sn_hist_percentile(&h, 34), 2);
+	KT_EQ(sn_hist_percentile(&h, 33), 1);
+	KT_EQ(sn_hist_percentile(&h, 0.1), 1);
+	KT_EQ(sn_hist_percentile(&h, 67), 3);
+
+	sn_hist_init(&h);
+	for (uint64_t v = 1; v <= 10; v++)
+		sn_hist_record(&h, v);
+	/* p * total lands exactly on a rank despite binary rounding. */
+	KT_EQ(sn_hist_percentile(&h, 90), 9);
+	KT_EQ(sn_hist_percentile(&h, 70), 7);
+	KT_EQ(sn_hist_percentile(&h, 10), 1);
+}
+
 static const struct kt_case cases[] = {
 	KT_CASE(small_values_are_exact),
 	KT_CASE(buckets_contain_their_values),
@@ -115,6 +138,7 @@ static const struct kt_case cases[] = {
 	KT_CASE(percentiles_within_relative_error),
 	KT_CASE(merge_equals_combined),
 	KT_CASE(empty_histogram),
+	KT_CASE(percentile_uses_nearest_rank),
 };
 
 int main(int argc, char **argv)

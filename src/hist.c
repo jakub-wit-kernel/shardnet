@@ -72,7 +72,17 @@ uint64_t sn_hist_percentile(const sn_hist *h, double p)
 		return 0;
 	if (p >= 100.0)
 		return h->max;
-	rank = (uint64_t)(p / 100.0 * (double)h->total);
+	/*
+	 * Nearest rank: ceil(p / 100 * total). Truncating instead would report
+	 * the value below the percentile whenever the product is fractional
+	 * (p50 of {1, 2, 3} would be 1). The tolerance keeps products such as
+	 * 0.7 * 10 = 7.000000000000001 from rounding up a whole rank.
+	 */
+	double want = p / 100.0 * (double)h->total;
+
+	rank = (uint64_t)want;
+	if ((double)rank < want * (1.0 - 1e-12))
+		rank++;
 	if (rank == 0)
 		rank = 1;
 	for (unsigned i = 0; i < SN_HIST_BUCKETS; i++) {
