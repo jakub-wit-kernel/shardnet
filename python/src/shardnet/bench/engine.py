@@ -20,6 +20,9 @@ due, and freed slots pick up any backlog immediately (see
 :mod:`shardnet.bench.schedule` for the coordinated-omission
 correction). The schedule starts with the warm-up, so a backlog built
 up during the warm-up still counts against the measured latency.
+Requests still unsent when the run ends are reported as ``unsent``: a
+non-zero count means the target (or the client) could not keep up with
+the offered rate, and the true tail is even worse than measured.
 
 With ``ramp`` set, slot ``i`` of ``n`` opens its first connection
 ``ramp * i / n`` seconds after the start, so a server sees connections
@@ -246,6 +249,8 @@ class Engine:
             self.recorder.series.truncate(int(self.recorder.elapsed_s))
         snap = self.recorder.snapshot()
         snap.last_error = self.last_error
+        if self._open_loop is not None and self.recorder.measure_end_ns:
+            snap.unsent = self._open_loop.backlog(self.recorder.measure_end_ns)
         return snap
 
 

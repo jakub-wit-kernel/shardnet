@@ -157,6 +157,7 @@ class RecorderSnapshot:
         "lost",
         "requests",
         "series",
+        "unsent",
     )
 
     def __init__(
@@ -172,9 +173,11 @@ class RecorderSnapshot:
         hist: Histogram | None = None,
         series: TimeSeries | None = None,
         last_error: str = "",
+        unsent: int = 0,
     ) -> None:
         self.elapsed_s = elapsed_s
         self.last_error = last_error
+        self.unsent = unsent  # open loop: due by the end but never sent
         self.requests = requests
         self.bytes = bytes
         self.lost = lost
@@ -199,6 +202,7 @@ class RecorderSnapshot:
         self.bytes += other.bytes
         self.lost += other.lost
         self.connects += other.connects
+        self.unsent += other.unsent
         for k, v in other.errors.items():
             self.errors[k] = self.errors.get(k, 0) + v
         for k, v in other.codes.items():
@@ -219,6 +223,7 @@ class RecorderSnapshot:
             "hist": self.hist.to_dict(),
             "series": self.series.to_dict(),
             "last_error": self.last_error,
+            "unsent": self.unsent,
         }
 
     @classmethod
@@ -235,6 +240,7 @@ class RecorderSnapshot:
                 hist=Histogram.from_dict(data.get("hist", {})),
                 series=TimeSeries.from_dict(data.get("series", [])),
                 last_error=str(data.get("last_error", "")),
+                unsent=int(data.get("unsent", 0)),
             )
         except (AttributeError, TypeError) as e:
             raise ValueError(f"malformed stats: {e}") from None

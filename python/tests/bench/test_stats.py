@@ -149,3 +149,9 @@ def test_connects_count_in_every_phase_and_merge() -> None:
     assert snap.connects == 3
     snap.merge(RecorderSnapshot(connects=2))
     assert RecorderSnapshot.from_dict(snap.to_dict()).connects == 5
+
+
+def test_unsent_merges_and_round_trips() -> None:
+    a = RecorderSnapshot(unsent=3)
+    a.merge(RecorderSnapshot(unsent=4))
+    assert RecorderSnapshot.from_dict(a.to_dict()).unsent == 7

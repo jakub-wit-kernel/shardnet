@@ -145,6 +145,7 @@ async def test_open_loop_sends_at_the_requested_rate() -> None:
         snap = await Engine(w).run()
     assert snap.error_total == 0
     assert 170 <= snap.requests <= 230  # 500/s for 0.4 s
+    assert snap.unsent <= 2
     assert snap.hist.percentile(50) < 20_000_000
 
 
@@ -162,6 +163,7 @@ async def test_open_loop_latency_includes_time_spent_waiting() -> None:
     assert snap.hist.max is not None
     assert snap.hist.max > 100_000_000
     assert snap.hist.percentile(50) > 50_000_000
+    assert snap.unsent > 20  # 80 offered, at most ~20 served
 
 
 async def test_open_loop_survives_refused_connections() -> None:

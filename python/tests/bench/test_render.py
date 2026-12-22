@@ -160,3 +160,13 @@ def test_text_reports_reconnects_only_when_there_were_any() -> None:
     assert "reconnects" not in render_text(r)
     r.stats.connects = 10
     assert "  reconnects 6" in render_text(r)
+
+
+def test_text_open_loop_summary_warns_when_behind() -> None:
+    r = make_result(rate=400)
+    text = render_text(r)
+    assert "  open loop  offered 400 req/s, achieved 200 req/s, unsent 0" in text
+    assert "fell behind" not in text
+    r.stats.unsent = 50
+    assert "fell behind" in render_text(r)
+    assert "open loop" not in render_text(make_result())

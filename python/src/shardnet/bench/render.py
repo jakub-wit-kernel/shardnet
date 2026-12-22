@@ -69,6 +69,16 @@ def render_text(
         lines.append(f"    by kind  {detail}")
     if st.last_error:
         lines.append(f"    last     {st.last_error}")
+    if not w.closed_loop:
+        lines.append(
+            f"  open loop  offered {w.rate:g} req/s, achieved {m['rps']:.0f} req/s, "
+            f"unsent {st.unsent}"
+        )
+        if st.unsent:
+            lines.append(
+                "    the target fell behind the offered rate; latency includes "
+                "queueing and unsent requests are not in it"
+            )
     if st.connects > w.conns:
         lines.append(f"  reconnects {st.connects - w.conns}")
     if w.proto not in ("tcp", "udp") and st.codes:
