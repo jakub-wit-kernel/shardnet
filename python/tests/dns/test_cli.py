@@ -297,3 +297,22 @@ def test_check_zone_reports_every_problem(
     assert "No such file" in captured.err
     assert "syntax.zone:3: A needs 1 field" in captured.err
     assert "serial 1" in captured.out
+
+
+async def test_serve_with_tuning_flags(zone_file: Path) -> None:
+    server = await ServeProcess.start(
+        "--zone", str(zone_file), "--udp-payload", "4096", "--rate-limit", "1000",
+        "--rate-burst", "100", "--max-negative-ttl", "60", "--log-level", "warn",
+    )  # fmt: skip
+    try:
+        assert len((await server.ask("www.example.com.")).answer) == 2
+    finally:
+        assert await server.stop() == 0
+
+
+async def test_serve_rejects_a_bad_payload_size(zone_file: Path) -> None:
+    code, _, err = await run_cli(
+        "serve", "--port", "0", "--zone", str(zone_file), "--udp-payload", "100"
+    )
+    assert code == 2
+    assert "udp_payload" in err

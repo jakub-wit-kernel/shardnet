@@ -165,6 +165,19 @@ def _add_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     p.add_argument(
         "--upstream-timeout", type=float, default=2.0, help="seconds per upstream try"
     )
+    p.add_argument(
+        "--max-negative-ttl", type=int, default=3600, help="cap for cached NXDOMAIN"
+    )
+    p.add_argument(
+        "--udp-payload", type=int, default=1232, help="largest EDNS UDP response"
+    )
+    p.add_argument(
+        "--rate-limit",
+        type=float,
+        default=0.0,
+        help="UDP responses per second per client network (0: off)",
+    )
+    p.add_argument("--rate-burst", type=int, default=None, help="rate limit burst")
     p.add_argument("--drain", type=float, default=5.0, help="seconds to drain on stop")
     p.add_argument("--log-level", default="info", help="error, warn, info or debug")
 
@@ -183,7 +196,11 @@ def _serve_config(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> Dn
             cache_size=ns.cache_size,
             min_ttl=ns.min_ttl,
             max_ttl=ns.max_ttl,
+            max_negative_ttl=ns.max_negative_ttl,
             upstream_timeout=ns.upstream_timeout,
+            udp_payload=ns.udp_payload,
+            rate_limit=ns.rate_limit,
+            rate_burst=ns.rate_burst,
         )
     except ValueError as e:
         parser.error(str(e))
@@ -216,7 +233,11 @@ def _run_serve(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     config = _serve_config(parser, ns)
     configure_logging(ns.log_level)
     try:
-        asyncio.run(_serve(DnsService(config), ns.drain))
+        service = DnsService(config)
+    except ValueError as e:
+        parser.error(str(e))
+    try:
+        asyncio.run(_serve(service, ns.drain))
     except (DnsError, OSError) as e:
         print(f"shardnet dns: {e}", file=sys.stderr)
         return 1

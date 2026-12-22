@@ -28,7 +28,8 @@ from .errors import DnsError
 from .forwarder import Forwarder
 from .message import Message
 from .name import Name
-from .server import DEFAULT_UDP_PAYLOAD, DnsServer
+from .ratelimit import RateLimiter
+from .server import DEFAULT_UDP_PAYLOAD, MIN_UDP_PAYLOAD, DnsServer
 from .transport import Server
 from .zone import Zone, load_zone
 
@@ -96,6 +97,8 @@ class DnsConfig:
     upstream_timeout: float = 2.0
     udp_payload: int = DEFAULT_UDP_PAYLOAD
     tcp_idle_timeout: float = 10.0
+    rate_limit: float = 0.0
+    rate_burst: int | None = None
 
 
 class DnsService:
@@ -104,6 +107,8 @@ class DnsService:
     def __init__(self, config: DnsConfig) -> None:
         if not config.zones and not config.forwarders:
             raise ValueError("configure at least one zone or one upstream")
+        if not MIN_UDP_PAYLOAD <= config.udp_payload <= 0xFFFF:
+            raise ValueError(f"udp_payload must be {MIN_UDP_PAYLOAD}..65535")
         self.config = config
         self.authority = Authority()
         self.forwarder: Forwarder | None = None
@@ -123,6 +128,11 @@ class DnsService:
             config.port,
             udp_payload=config.udp_payload,
             tcp_idle_timeout=config.tcp_idle_timeout,
+            rate_limiter=(
+                RateLimiter(config.rate_limit, config.rate_burst)
+                if config.rate_limit > 0
+                else None
+            ),
         )
 
     @property

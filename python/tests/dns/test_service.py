@@ -56,9 +56,20 @@ def test_duplicate_zones_are_refused(tmp_path: Path) -> None:
         load_zones([ZoneSource(path), ZoneSource(path)])
 
 
-def test_service_needs_something_to_serve() -> None:
+def test_service_config_checks(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="at least one zone"):
         DnsService(DnsConfig(port=0))
+    zones = [ZoneSource(tmp_path / "z")]
+    with pytest.raises(ValueError, match="udp_payload"):
+        DnsService(DnsConfig(port=0, zones=zones, udp_payload=100))
+
+
+def test_rate_limit_is_optional(tmp_path: Path) -> None:
+    zones = [ZoneSource(tmp_path / "z")]
+    assert DnsService(DnsConfig(port=0, zones=zones)).server.rate_limiter is None
+    limited = DnsService(DnsConfig(port=0, zones=zones, rate_limit=50, rate_burst=5))
+    assert limited.server.rate_limiter is not None
+    assert limited.server.rate_limiter.burst == 5
 
 
 async def test_zones_forwarding_and_refusal(tmp_path: Path) -> None:
