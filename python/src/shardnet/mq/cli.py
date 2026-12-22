@@ -7,6 +7,8 @@ Commands::
     shardnet mq topics create NAME [--partitions N] [--config KEY=VALUE ...]
     shardnet mq topics list
     shardnet mq topics delete NAME
+    shardnet mq produce TOPIC [--parse-key] [--separator SEP] [--acks A]
+    shardnet mq consume TOPIC [--group G] [--from-beginning] [--max N]
 
 Client commands find the broker through ``--bootstrap`` (default
 ``$SHARDNET_MQ_BOOTSTRAP`` or ``127.0.0.1:7092``). ``serve`` settings come
@@ -14,6 +16,12 @@ from, lowest precedence first: defaults, the TOML file, ``SHARDNET_MQ_*``
 environment variables, and flags. Once listening it prints
 ``listening mq=<port>`` on stdout, then runs until SIGINT or SIGTERM and
 drains in-flight requests before exiting.
+
+``produce`` sends one record per stdin line (with ``--parse-key``, the
+text before the first separator is the key). ``consume`` prints one
+record per line until ``--max`` records, ``--timeout`` seconds without
+a record, or a signal; with ``--group`` it consumes as a group member
+and commits its position on exit.
 """
 
 from __future__ import annotations
@@ -28,13 +36,16 @@ from typing import Any
 
 from shardnet.common.config import build, env_overrides, load_toml, merge
 from shardnet.common.errors import ConfigError, ShardnetError
-from shardnet.common.lifecycle import run_service
+from shardnet.common.lifecycle import ShutdownSignal, run_service
 from shardnet.common.log import configure_logging, get_logger
 
+from . import messages as m
 from .admin import Admin
 from .broker import Broker
 from .config import DEFAULT_PORT, BrokerConfig
+from .consumer import Consumer, OffsetReset
 from .errors import MQError
+from .producer import Producer, RecordMetadata
 
 __all__ = ["main"]
 
@@ -95,7 +106,38 @@ def build_parser() -> argparse.ArgumentParser:
     delete.add_argument("name")
     delete.set_defaults(func=_cmd_topics_delete)
 
-    for p in (create, listing, delete):
+    produce = sub.add_parser("produce", help="send stdin lines as records")
+    produce.add_argument("topic")
+    produce.add_argument(
+        "--parse-key", action="store_true", help="split each line into KEY<sep>VALUE"
+    )
+    produce.add_argument("--separator", default="=", help="key separator (default =)")
+    produce.add_argument(
+        "--partition", type=int, help="send everything to this partition"
+    )
+    produce.add_argument(
+        "--acks", choices=["0", "1", "all"], default="1", help="acknowledgement level"
+    )
+    produce.add_argument("--linger-ms", type=int, default=5)
+    produce.set_defaults(func=_cmd_produce)
+
+    consume = sub.add_parser("consume", help="print records, one per line")
+    consume.add_argument("topic")
+    consume.add_argument("--group", help="consume as a member of this group")
+    consume.add_argument(
+        "--from-beginning",
+        action="store_true",
+        help="start at the oldest record when there is no committed offset",
+    )
+    consume.add_argument("--max", type=int, help="exit after this many records")
+    consume.add_argument(
+        "--timeout", type=float, help="exit after this many seconds without a record"
+    )
+    consume.add_argument("--print-key", action="store_true", help="print KEY<sep>VALUE")
+    consume.add_argument("--separator", default="=", help="key separator (default =)")
+    consume.set_defaults(func=_cmd_consume)
+
+    for p in (create, listing, delete, produce, consume):
         _add_bootstrap(p)
     return parser
 
@@ -181,6 +223,97 @@ async def _topics_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- produce / consume -------------------------------------------------------
+
+
+class _Tally:
+    """Counts acknowledged and failed sends without keeping the futures."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self.failed = 0
+        self.first_error: BaseException | None = None
+
+    def __call__(self, future: asyncio.Future[RecordMetadata]) -> None:
+        error = None if future.cancelled() else future.exception()
+        if future.cancelled() or error is not None:
+            self.failed += 1
+            self.first_error = self.first_error or error
+        else:
+            self.sent += 1
+
+
+async def _produce(args: argparse.Namespace) -> int:
+    loop = asyncio.get_running_loop()
+    stdin = sys.stdin.buffer
+    separator = args.separator.encode()
+    acks = m.ACKS_ALL if args.acks == "all" else int(args.acks)
+    tally = _Tally()
+    async with Producer(
+        _bootstrap(args), acks=acks, linger_ms=args.linger_ms
+    ) as producer:
+        await producer.partition_count(args.topic)  # fail fast on a missing topic
+        while True:
+            # One line per hop keeps interactive input flowing record by record.
+            raw = await loop.run_in_executor(None, stdin.readline)
+            if not raw:
+                break
+            value = raw.rstrip(b"\r\n")
+            key = None
+            if args.parse_key:
+                head, sep, tail = value.partition(separator)
+                if sep:
+                    key, value = head, tail
+            future = await producer.send(
+                args.topic, value, key=key, partition=args.partition
+            )
+            future.add_done_callback(tally)
+        await producer.flush()
+    print(f"produced {tally.sent} record(s)", file=sys.stderr)
+    if tally.failed:
+        print(
+            f"shardnet mq: {tally.failed} record(s) failed: {tally.first_error}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+async def _consume(args: argparse.Namespace) -> int:
+    reset: OffsetReset = "earliest" if args.from_beginning else "latest"
+    consumer = Consumer(_bootstrap(args), group_id=args.group, auto_offset_reset=reset)
+    out = sys.stdout.buffer
+    separator = args.separator.encode()
+    remaining = args.max
+    loop = asyncio.get_running_loop()
+    last_record = loop.time()
+    async with ShutdownSignal() as stop, consumer:
+        if args.group:
+            consumer.subscribe([args.topic])
+        else:
+            admin = Admin(_bootstrap(args))
+            try:
+                count = await admin.partition_count(args.topic)
+            finally:
+                await admin.close()
+            consumer.assign((args.topic, p) for p in range(count))
+        while not stop.is_set() and (remaining is None or remaining > 0):
+            limit = 500 if remaining is None else min(500, remaining)
+            records = await consumer.poll(timeout_ms=200, max_records=limit)
+            for record in records:
+                if args.print_key:
+                    out.write((record.key or b"") + separator)
+                out.write((record.value or b"") + b"\n")
+            out.flush()
+            if records:
+                last_record = loop.time()
+                if remaining is not None:
+                    remaining -= len(records)
+            elif args.timeout is not None and loop.time() - last_record >= args.timeout:
+                break
+    return 0
+
+
 def _client_command(
     run: Callable[[argparse.Namespace], Coroutine[Any, Any, int]],
 ) -> Callable[[argparse.Namespace], int]:
@@ -199,6 +332,8 @@ def _client_command(
 _cmd_topics_create = _client_command(_topics_create)
 _cmd_topics_list = _client_command(_topics_list)
 _cmd_topics_delete = _client_command(_topics_delete)
+_cmd_produce = _client_command(_produce)
+_cmd_consume = _client_command(_consume)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

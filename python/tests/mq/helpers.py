@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from shardnet.mq import messages as m
 from shardnet.mq.codec import Frame, FrameDecoder, encode_frame
@@ -29,6 +29,18 @@ async def wait_for(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + within
     while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition not reached before the deadline")
+        await asyncio.sleep(interval)
+
+
+async def wait_for_async(
+    check: Callable[[], Awaitable[bool]], within: float = 10.0, interval: float = 0.05
+) -> None:
+    """Like :func:`wait_for`, for checks that need to await (a request)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within
+    while not await check():
         if loop.time() > deadline:
             raise AssertionError("condition not reached before the deadline")
         await asyncio.sleep(interval)

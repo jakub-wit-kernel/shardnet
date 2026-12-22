@@ -13,6 +13,10 @@ from pathlib import Path
 import pytest
 
 from shardnet.mq import cli
+from shardnet.mq.admin import Admin
+from shardnet.mq.errors import MQError
+
+from .helpers import wait_for_async
 
 
 async def run(
@@ -166,3 +170,92 @@ def test_bad_arguments(capsys: pytest.CaptureFixture[str]) -> None:
         cli.main(["--log-level", "loud", "topics", "list"])
     with pytest.raises(SystemExit):
         cli.main([])
+
+
+async def test_produce_and_consume_with_keys(server: Server) -> None:
+    b = ["--bootstrap", server.bootstrap]
+    assert (await run("topics", "create", "logs", "--partitions", "3", *b))[0] == 0
+    lines = b"".join(b"user%d=event-%03d\n" % (i % 4, i) for i in range(60))
+    code, _, err = await run("produce", "logs", "--parse-key", *b, stdin=lines)
+    assert code == 0
+    assert "produced 60 record(s)" in err
+
+    code, out, _ = await run(
+        "consume",
+        "logs",
+        "--group",
+        "g",
+        "--from-beginning",
+        "--max",
+        "60",
+        "--print-key",
+        *b,
+    )
+    assert code == 0
+    got = out.splitlines()
+    assert sorted(got) == sorted(f"user{i % 4}=event-{i:03d}" for i in range(60))
+    # Each key lives in one partition, so its events arrive in order.
+    for user in range(4):
+        events = [line for line in got if line.startswith(f"user{user}=")]
+        assert events == sorted(events)
+
+    # The group committed its position: nothing new to read.
+    code, out, _ = await run("consume", "logs", "--group", "g", "--timeout", "0.5", *b)
+    assert (code, out) == (0, "")
+
+
+async def test_consume_without_group_and_explicit_partition(server: Server) -> None:
+    b = ["--bootstrap", server.bootstrap]
+    await run("topics", "create", "plain", "--partitions", "2", *b)
+    code, _, _ = await run(
+        "produce",
+        "plain",
+        "--partition",
+        "1",
+        "--acks",
+        "all",
+        *b,
+        stdin=b"first\nsecond\n",
+    )
+    assert code == 0
+    code, out, _ = await run("consume", "plain", "--from-beginning", "--max", "2", *b)
+    assert (code, out) == (0, "first\nsecond\n")
+
+
+async def test_produce_to_a_missing_topic_fails(server: Server) -> None:
+    code, _, err = await run(
+        "produce", "nope", "--bootstrap", server.bootstrap, stdin=b"x\n"
+    )
+    assert code == 1
+    assert "UNKNOWN_TOPIC_OR_PARTITION" in err
+
+
+async def test_consume_stops_on_sigterm(server: Server) -> None:
+    b = ["--bootstrap", server.bootstrap]
+    await run("topics", "create", "quiet", *b)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "shardnet",
+        "mq",
+        "consume",
+        "quiet",
+        "--group",
+        "q",
+        *b,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    # The signal handler is installed before the consumer joins its group.
+    async with Admin(server.bootstrap) as admin:
+
+        async def joined() -> bool:
+            try:
+                return bool((await admin.describe_group("q")).members)
+            except MQError:
+                return False
+
+        await wait_for_async(joined)
+    proc.send_signal(signal.SIGTERM)
+    async with asyncio.timeout(10):
+        assert await proc.wait() == 0
