@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable
 
 Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
@@ -23,6 +24,7 @@ class Server:
         self._writers: set[asyncio.StreamWriter] = set()
         self.port = 0
         self.accepted = 0
+        self.accept_times: list[float] = []
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -32,6 +34,7 @@ class Server:
         self._tasks.add(task)  # type: ignore[arg-type]
         self._writers.add(writer)
         self.accepted += 1
+        self.accept_times.append(time.monotonic())
         try:
             await self._handler(reader, writer)
         except (ConnectionError, asyncio.IncompleteReadError):

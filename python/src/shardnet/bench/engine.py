@@ -16,6 +16,11 @@ that window are not recorded, as in ``snbench``.
 The closed loop lives here: every freed pipeline slot is refilled at
 once, so each connection always has ``depth`` requests in flight.
 
+With ``ramp`` set, slot ``i`` of ``n`` opens its first connection
+``ramp * i / n`` seconds after the start, so a server sees connections
+arrive at a steady rate. A ramp longer than the warm-up continues into
+the measurement, which the per-second series then shows.
+
 A sweeper task expires requests a quarter of the timeout at a time, so
 a timeout fires at most 25% late without a timer per request.
 """
@@ -63,6 +68,7 @@ class _Slot:
 
     async def run(self) -> None:
         engine = self.engine
+        await engine.sleep_until(engine.ramp_start(self.index))
         backoff = _BACKOFF_MIN
         while not engine.done:
             self.closed.clear()
@@ -101,6 +107,7 @@ class Engine:
         self.done = False
         self.last_error = ""
         self._open: set[Conn] = set()  # every live connection, even orphans
+        self._start_ns = 0
         self._slots = [_Slot(self, i) for i in range(workload.conns)]
 
     @property
@@ -154,7 +161,12 @@ class Engine:
             for conn in list(self._open):
                 conn.expire(now)
 
-    async def _sleep_until(self, at_ns: int) -> None:
+    def ramp_start(self, index: int) -> int:
+        """When slot ``index`` first connects: spread evenly over ``ramp``."""
+        w = self.workload
+        return self._start_ns + int(w.ramp * 1e9 * index / w.conns)
+
+    async def sleep_until(self, at_ns: int) -> None:
         delay = (at_ns - self.clock()) / 1e9
         if delay > 0:
             await asyncio.sleep(delay)
@@ -163,14 +175,15 @@ class Engine:
         """Run warm-up and measurement; return this worker's totals."""
         w = self.workload
         start = self.clock() if start_ns is None else start_ns
+        self._start_ns = start
         measure_at = start + int(w.warmup * 1e9)
         end_at = measure_at + int(w.duration * 1e9)
         tasks = [asyncio.create_task(s.run()) for s in self._slots]
         tasks.append(asyncio.create_task(self._sweep()))
         try:
-            await self._sleep_until(measure_at)
+            await self.sleep_until(measure_at)
             self.recorder.start_measuring()
-            await self._sleep_until(end_at)
+            await self.sleep_until(end_at)
             self.recorder.finish()
         finally:
             self.done = True

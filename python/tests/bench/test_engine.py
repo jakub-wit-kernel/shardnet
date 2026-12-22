@@ -113,3 +113,24 @@ async def test_slow_server_within_the_timeout_shows_in_latency() -> None:
 def test_sweep_interval_is_a_quarter_of_the_timeout() -> None:
     assert Engine(workload(1, timeout=0.4)).sweep_interval() == 0.1
     assert Engine(workload(1, timeout=60)).sweep_interval() == 0.25
+
+
+async def test_ramp_spreads_connection_opens() -> None:
+    async with servers.Server(servers.echo) as srv:
+        w = workload(srv.port, conns=4, warmup=0.3, duration=0.05, ramp=0.24)
+        engine = Engine(w)
+        snap = await engine.run()
+    assert srv.accepted == 4
+    first, last = srv.accept_times[0], srv.accept_times[-1]
+    assert last - first >= 0.17  # slot 3 waits 0.18 s
+    assert snap.error_total == 0
+
+
+def test_ramp_start_offsets() -> None:
+    engine = Engine(workload(1, conns=4, ramp=2.0))
+    assert [engine.ramp_start(i) for i in range(4)] == [
+        0,
+        500_000_000,
+        1_000_000_000,
+        1_500_000_000,
+    ]
