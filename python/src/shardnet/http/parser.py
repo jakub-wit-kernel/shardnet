@@ -35,6 +35,7 @@ from .errors import (
 from .headers import Headers
 
 __all__ = [
+    "ConnectionClosed",
     "Data",
     "EndOfMessage",
     "Event",
@@ -94,7 +95,12 @@ class EndOfMessage:
     trailers: Headers = field(default_factory=Headers)
 
 
-Event = RequestHead | Data | EndOfMessage
+@dataclass(slots=True)
+class ConnectionClosed:
+    """The peer closed its side cleanly, between two messages."""
+
+
+Event = RequestHead | Data | EndOfMessage | ConnectionClosed
 
 
 class Pending(enum.Enum):
@@ -124,6 +130,8 @@ class RequestParser:
         self.limits = limits or Limits()
         self._buf = bytearray()
         self._scan = 0
+        self._eof = False
+        self.keep_alive = True
         self._state = _State.START
         self._method = ""
         self._target = ""
@@ -136,10 +144,44 @@ class RequestParser:
 
     def feed(self, data: bytes) -> None:
         """Append bytes received from the peer."""
+        if self._eof:
+            raise RuntimeError("feed() after feed_eof()")
         self._buf += data
+
+    def feed_eof(self) -> None:
+        """Record that the peer will send nothing more."""
+        self._eof = True
+
+    @property
+    def buffered(self) -> int:
+        """Bytes received but not yet turned into events.
+
+        Servers pause reading when this grows, so a client that pipelines
+        requests faster than they are answered cannot fill memory.
+        """
+        return len(self._buf)
+
+    def take_buffered(self) -> bytes:
+        """Remove and return unparsed bytes, after a protocol switch."""
+        if self._state is not _State.DONE:
+            raise RuntimeError("the current message is not complete")
+        data = bytes(self._buf)
+        self._buf.clear()
+        self._scan = 0
+        return data
 
     def next_event(self) -> Event | Pending:
         """The next event, or a :class:`Pending` marker. Raises ParseError."""
+        event = self._next_event()
+        if event is Pending.NEED_DATA and self._eof:
+            if self._state is _State.START and not self._buf:
+                self._state = _State.DONE
+                self.keep_alive = False
+                return ConnectionClosed()
+            raise ParseError("connection closed in the middle of a request")
+        return event
+
+    def _next_event(self) -> Event | Pending:
         while True:
             state = self._state
             if state is _State.START:
@@ -199,6 +241,8 @@ class RequestParser:
         """Begin parsing the next message on the same connection."""
         if self._state is not _State.DONE:
             raise RuntimeError("the current message is not complete")
+        if not self.keep_alive:
+            raise RuntimeError("the connection is not persistent")
         self._state = _State.START
         self._headers = Headers()
         self._trailers = Headers()
@@ -271,6 +315,7 @@ class RequestParser:
             hosts = headers.getall("host")
             if len(hosts) != 1:
                 raise ParseError("an HTTP/1.1 request needs exactly one Host")
+        head.keep_alive = self.keep_alive = _keep_alive(head.version, headers)
         if "transfer-encoding" in headers:
             if head.version < (1, 1):
                 raise ParseError("Transfer-Encoding in an HTTP/1.0 request")
@@ -301,6 +346,14 @@ class RequestParser:
         self._body_bytes += self._remaining
         self._check_body_size(self._body_bytes)
         self._state = _State.CHUNK_DATA if self._remaining else _State.TRAILERS
+
+
+def _keep_alive(version: tuple[int, int], headers: Headers) -> bool:
+    """RFC 9112 9.3: 1.1 persists unless closed, 1.0 only on request."""
+    tokens = headers.get_list("connection")
+    if "close" in tokens:
+        return False
+    return version >= (1, 1) or "keep-alive" in tokens
 
 
 def _parse_version(raw: bytes) -> tuple[int, int]:
