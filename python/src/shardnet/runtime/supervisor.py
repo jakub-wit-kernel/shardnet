@@ -1,0 +1,535 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Multi-process mode: a supervisor forking one process per worker.
+
+Python runs one thread of Python at a time, so where the C engine uses a
+thread per worker, the runtime uses a process per worker. Each process
+binds its own ``SO_REUSEPORT`` sockets and the kernel balances between
+them exactly as between C worker threads.
+
+The supervisor:
+
+- forks worker 0 first and learns the ports it bound (port 0 picks one),
+  then forks the rest onto the same ports, like ``sn_server_create``;
+- talks to each worker over a socketpair carrying JSON lines
+  (:mod:`~shardnet.runtime.control`): readiness, stats, stop;
+- watches each child through a pidfd, so a crash is noticed at once
+  without SIGCHLD handlers or asyncio's deprecated child watchers;
+- restarts crashed workers after an exponential backoff, and gives a
+  slot up once it crashes more than ``max_restarts`` times within
+  ``window`` seconds (a crash loop); when every slot has given up,
+  :meth:`Supervisor.wait_failed` returns;
+- stops gracefully: every worker drains for ``drain`` seconds and then
+  force-closes its connections itself; a worker still alive
+  ``kill_grace`` seconds after that is killed.
+
+Fork safety: the fork happens inside the supervisor's running loop, so
+the child never touches that loop; :func:`~shardnet.runtime.process.reset_after_fork`
+scrubs what it inherited and the worker builds a new loop afterwards.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import os
+import signal
+import socket
+import sys
+import time
+from collections import deque
+
+from shardnet.common.errors import ConfigError, ProtocolError, ShardnetError
+from shardnet.common.log import get_logger
+
+from .config import RuntimeConfig
+from .control import ControlChannel
+from .handler import HandlerSpec
+from .process import reset_after_fork, run_worker_process
+from .stats import Stats, aggregate
+
+__all__ = ["RestartPolicy", "Supervisor", "WorkerInfo", "WorkerStartError"]
+
+log = get_logger("runtime")
+
+# How often to poll for exits where pidfds are unavailable (old kernels,
+# restrictive seccomp profiles).
+_POLL_INTERVAL = 0.05
+
+
+class WorkerStartError(ShardnetError):
+    """A worker process died or hung before reporting ready."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RestartPolicy:
+    """When and how fast crashed workers come back."""
+
+    backoff_initial: float = 0.1
+    backoff_max: float = 5.0
+    max_restarts: int = 5
+    """Crashes tolerated within ``window`` before a slot is given up."""
+    window: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.backoff_initial < 0 or self.backoff_max < self.backoff_initial:
+            raise ConfigError("restart", "need 0 <= backoff_initial <= backoff_max")
+        if self.max_restarts < 0 or self.window <= 0:
+            raise ConfigError("restart", "need max_restarts >= 0 and window > 0")
+
+    def delay(self, recent_crashes: int) -> float:
+        """Backoff before the restart that follows ``recent_crashes``."""
+        if recent_crashes <= 0:
+            return 0.0
+        return min(self.backoff_max, self.backoff_initial * 2 ** (recent_crashes - 1))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WorkerInfo:
+    """What the supervisor knows about one worker slot."""
+
+    index: int
+    pid: int | None
+    restarts: int
+    given_up: bool
+
+
+class _Slot:
+    """One worker position and its current process, if any."""
+
+    def __init__(self, index: int, loop: asyncio.AbstractEventLoop) -> None:
+        self.index = index
+        self.loop = loop
+        self.pid: int | None = None
+        self.sock: socket.socket | None = None
+        self.channel: ControlChannel | None = None
+        self.pidfd: int | None = None
+        self.reader: asyncio.Task[None] | None = None
+        self.poller: asyncio.TimerHandle | None = None
+        self.restart: asyncio.Task[None] | None = None
+        self.ready: asyncio.Future[dict[str, object]] = loop.create_future()
+        self.exited: asyncio.Future[int] = loop.create_future()
+        self.pending: dict[int, asyncio.Future[Stats]] = {}
+        self.last_stats = Stats()
+        self.retired = Stats()
+        self.crashes: deque[float] = deque()
+        self.restarts = 0
+        self.given_up = False
+
+    @property
+    def alive(self) -> bool:
+        return self.pid is not None
+
+    def info(self) -> WorkerInfo:
+        return WorkerInfo(self.index, self.pid, self.restarts, self.given_up)
+
+
+class Supervisor:
+    """Forks and tends ``config.workers`` worker processes. A ``Service``."""
+
+    def __init__(
+        self,
+        handler: HandlerSpec,
+        config: RuntimeConfig,
+        *,
+        drain: float = 5.0,
+        restart: RestartPolicy | None = None,
+        start_timeout: float = 10.0,
+        kill_grace: float = 2.0,
+    ) -> None:
+        self.config = config
+        self.restart_policy = restart if restart is not None else RestartPolicy()
+        self._handler = handler
+        self._drain = drain
+        self._start_timeout = start_timeout
+        self._kill_grace = kill_grace
+        self._slots: list[_Slot] = []
+        self._ports: tuple[int | None, int | None] = (None, None)
+        self._close_in_child: list[socket.socket | int] = []
+        self._seq = 0
+        self._running = False
+        self._stopping = False
+        self._stop_task: asyncio.Future[None] | None = None
+        self._failed: asyncio.Event | None = None
+
+    # ---- introspection -----------------------------------------------------
+
+    @property
+    def nworkers(self) -> int:
+        return self.config.workers
+
+    @property
+    def tcp_port(self) -> int:
+        port = self._ports[0]
+        return -1 if port is None else port
+
+    @property
+    def udp_port(self) -> int:
+        port = self._ports[1]
+        return -1 if port is None else port
+
+    def workers(self) -> list[WorkerInfo]:
+        return [slot.info() for slot in self._slots]
+
+    def close_in_child(self, resource: socket.socket | int) -> None:
+        """Have every forked worker close ``resource`` (a listener, say).
+
+        Children inherit all of the supervisor's descriptors; a listening
+        socket kept open by a worker would outlive the supervisor's own
+        close of it.
+        """
+        self._close_in_child.append(resource)
+
+    # ---- lifecycle -----------------------------------------------------------
+
+    async def start(self) -> None:
+        """Fork every worker and wait until all of them are serving."""
+        if self._slots:
+            raise RuntimeError("supervisor already started")
+        loop = asyncio.get_running_loop()
+        self._failed = asyncio.Event()
+        self._slots = [_Slot(i, loop) for i in range(self.config.workers)]
+        try:
+            first = self._slots[0]
+            await self._spawn(first)
+            ready = await self._await_ready(first)
+            self._ports = (_port(ready, "tcp_port"), _port(ready, "udp_port"))
+            rest = self._slots[1:]
+            for slot in rest:
+                await self._spawn(slot)
+            await asyncio.gather(*(self._await_ready(slot) for slot in rest))
+        except BaseException:
+            await self.stop(0.0)
+            raise
+        self._running = True
+        log.info(
+            "started %d worker processes, tcp port %d, udp port %d",
+            len(self._slots),
+            self.tcp_port,
+            self.udp_port,
+        )
+
+    async def stop(self, drain: float = 0.0) -> None:
+        """Drain every worker, then kill stragglers. Idempotent."""
+        if self._stop_task is None:
+            self._stop_task = asyncio.ensure_future(self._stop(max(0.0, drain)))
+        await asyncio.shield(self._stop_task)
+
+    async def wait_failed(self) -> None:
+        """Return once every worker slot has been given up as crash-looping."""
+        if self._failed is None:
+            raise RuntimeError("supervisor not started")
+        await self._failed.wait()
+
+    # ---- stats ---------------------------------------------------------------
+
+    async def collect_stats(self, within: float = 1.0) -> list[Stats]:
+        """Fresh per-worker stats, in worker order.
+
+        Each slot's figure includes the counters of its dead incarnations.
+        A worker that does not answer within ``within`` seconds is
+        represented by its last report.
+        """
+        waits: dict[int, asyncio.Future[Stats]] = {}
+        for slot in self._slots:
+            if slot.channel is None or not slot.ready.done():
+                continue
+            self._seq += 1
+            fut: asyncio.Future[Stats] = slot.loop.create_future()
+            slot.pending[self._seq] = fut
+            try:
+                slot.channel.send_nowait({"op": "stats", "seq": self._seq})
+            except (ConnectionError, RuntimeError):
+                del slot.pending[self._seq]
+                continue
+            waits[slot.index] = fut
+        if waits:
+            await asyncio.wait(waits.values(), timeout=within)
+        out = []
+        for slot in self._slots:
+            fut_or_none = waits.get(slot.index)
+            if (
+                fut_or_none is not None
+                and fut_or_none.done()
+                and not fut_or_none.cancelled()
+            ):
+                with contextlib.suppress(Exception):
+                    slot.last_stats = fut_or_none.result()
+            for seq in [s for s, f in slot.pending.items() if f is fut_or_none]:
+                del slot.pending[seq]
+            out.append(slot.retired + slot.last_stats)
+        return out
+
+    async def stats(self) -> Stats:
+        """Aggregate of :meth:`collect_stats`."""
+        return aggregate(await self.collect_stats())
+
+    # ---- process management -----------------------------------------------
+
+    async def _spawn(self, slot: _Slot) -> None:
+        parent_sock, child_sock = socket.socketpair()
+        inherited: list[socket.socket | int] = [parent_sock, *self._close_in_child]
+        for other in self._slots:
+            if other.sock is not None:
+                inherited.append(other.sock)
+            if other.pidfd is not None:
+                inherited.append(other.pidfd)
+        tcp, udp = self._ports
+        # Buffered output would otherwise be written twice: once by us and
+        # once by the child the first time it flushes.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - runs in the child, which _exits
+            code = 1
+            try:
+                reset_after_fork(inherited)
+                code = run_worker_process(
+                    slot.index,
+                    self._handler,
+                    self.config,
+                    child_sock,
+                    tcp_port=tcp,
+                    udp_port=udp,
+                    default_drain=self._drain,
+                )
+            finally:
+                os._exit(code)
+        child_sock.close()
+        slot.pid = pid
+        slot.sock = parent_sock
+        slot.ready = slot.loop.create_future()
+        slot.exited = slot.loop.create_future()
+        log.info("worker %d started, pid %d", slot.index, pid)
+        self._watch_exit(slot, pid)
+        slot.channel = await ControlChannel.open(parent_sock)
+        slot.reader = asyncio.ensure_future(self._read(slot, slot.channel))
+
+    async def _await_ready(self, slot: _Slot) -> dict[str, object]:
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(slot.ready), self._start_timeout
+            )
+        except TimeoutError:
+            pid = slot.pid
+            if pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            raise WorkerStartError(
+                f"worker {slot.index} not ready after {self._start_timeout:.1f} s"
+            ) from None
+
+    def _watch_exit(self, slot: _Slot, pid: int) -> None:
+        try:
+            pidfd = os.pidfd_open(pid)
+        except (AttributeError, OSError):
+            self._poll_exit(slot, pid)
+            return
+        slot.pidfd = pidfd
+        slot.loop.add_reader(pidfd, self._on_pidfd, slot, pid)
+
+    def _on_pidfd(self, slot: _Slot, pid: int) -> None:
+        if slot.pidfd is not None:
+            slot.loop.remove_reader(slot.pidfd)
+            os.close(slot.pidfd)
+            slot.pidfd = None
+        # The pidfd is readable only once the child has exited, so this
+        # does not block.
+        _, status = os.waitpid(pid, 0)
+        self._reaped(slot, pid, os.waitstatus_to_exitcode(status))
+
+    def _poll_exit(self, slot: _Slot, pid: int) -> None:
+        slot.poller = None
+        code = _try_reap(pid)
+        if code is None:
+            slot.poller = slot.loop.call_later(
+                _POLL_INTERVAL, self._poll_exit, slot, pid
+            )
+            return
+        self._reaped(slot, pid, code)
+
+    def _reaped(self, slot: _Slot, pid: int, code: int) -> None:
+        slot.pid = None
+        slot.retired.add(slot.last_stats.counters_only())
+        slot.last_stats = Stats()
+        self._close_channel(slot)
+        if not slot.ready.done():
+            slot.ready.set_exception(
+                WorkerStartError(f"worker {slot.index} exited with {_describe(code)}")
+            )
+            # Mark it retrieved: start() may have given up waiting already.
+            slot.ready.exception()
+        if not slot.exited.done():
+            slot.exited.set_result(code)
+        if self._stopping or not self._running:
+            log.info(
+                "worker %d (pid %d) exited with %s", slot.index, pid, _describe(code)
+            )
+            return
+        self._crashed(slot, pid, code)
+
+    def _crashed(self, slot: _Slot, pid: int, code: int) -> None:
+        policy = self.restart_policy
+        now = time.monotonic()
+        slot.crashes.append(now)
+        while slot.crashes and now - slot.crashes[0] > policy.window:
+            slot.crashes.popleft()
+        if len(slot.crashes) > policy.max_restarts:
+            slot.given_up = True
+            log.error(
+                "worker %d (pid %d) exited with %s; crash-looping (%d exits in "
+                "%.0f s), giving up",
+                slot.index,
+                pid,
+                _describe(code),
+                len(slot.crashes),
+                policy.window,
+            )
+            if self._failed is not None and all(s.given_up for s in self._slots):
+                self._failed.set()
+            return
+        delay = policy.delay(len(slot.crashes))
+        log.warning(
+            "worker %d (pid %d) exited with %s; restarting in %.2f s",
+            slot.index,
+            pid,
+            _describe(code),
+            delay,
+        )
+        slot.restart = asyncio.ensure_future(self._restart(slot, delay))
+
+    async def _restart(self, slot: _Slot, delay: float) -> None:
+        await asyncio.sleep(delay)
+        if self._stopping:
+            return
+        await self._spawn(slot)
+        slot.restarts += 1
+        try:
+            await self._await_ready(slot)
+        except WorkerStartError as e:
+            # Its exit (or our kill on timeout) is handled by the watcher,
+            # which counts the crash and schedules the next attempt.
+            log.warning("%s", e)
+
+    async def _read(self, slot: _Slot, channel: ControlChannel) -> None:
+        while True:
+            problem = None
+            try:
+                msg = await channel.recv()
+            except ProtocolError as e:
+                msg, problem = None, str(e)
+            if problem is not None:
+                log.error(
+                    "worker %d sent garbage (%s); killing it", slot.index, problem
+                )
+                if slot.pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(slot.pid, signal.SIGKILL)
+            if msg is None:
+                return
+            self._dispatch(slot, msg)
+
+    def _dispatch(self, slot: _Slot, msg: dict[str, object]) -> None:
+        op = msg["op"]
+        try:
+            if op == "ready":
+                if not slot.ready.done():
+                    slot.ready.set_result(msg)
+            elif op == "stats":
+                fut = slot.pending.pop(_int(msg.get("seq")), None)
+                stats = Stats.from_dict(_mapping(msg.get("stats")))
+                slot.last_stats = stats
+                if fut is not None and not fut.done():
+                    fut.set_result(stats)
+            elif op == "stopped":
+                slot.last_stats = Stats.from_dict(_mapping(msg.get("stats")))
+            else:
+                log.warning("worker %d: unknown op %r", slot.index, op)
+        except ValueError as e:
+            log.warning("worker %d: bad %r message: %s", slot.index, op, e)
+
+    def _close_channel(self, slot: _Slot) -> None:
+        for fut in slot.pending.values():
+            fut.cancel()
+        slot.pending.clear()
+        if slot.channel is not None:
+            slot.channel.close()
+            slot.channel = None
+        elif slot.sock is not None:
+            slot.sock.close()
+        slot.sock = None
+
+    async def _stop(self, drain: float) -> None:
+        self._stopping = True
+        for slot in self._slots:
+            if slot.restart is not None:
+                slot.restart.cancel()
+        alive = [slot for slot in self._slots if slot.alive]
+        for slot in alive:
+            if slot.channel is None:
+                continue
+            with contextlib.suppress(ConnectionError, RuntimeError):
+                slot.channel.send_nowait({"op": "stop", "drain": drain})
+        exits = [slot.exited for slot in alive]
+        if exits:
+            # Workers force-close their own connections at the deadline;
+            # kill_grace covers the time to do it and exit.
+            _, late = await asyncio.wait(exits, timeout=drain + self._kill_grace)
+            if late:
+                stuck = [s for s in alive if not s.exited.done()]
+                log.warning(
+                    "killing %d workers that did not exit in time: %s",
+                    len(stuck),
+                    ", ".join(str(s.pid) for s in stuck),
+                )
+                for slot in stuck:
+                    if slot.pid is not None:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(slot.pid, signal.SIGKILL)
+                await asyncio.wait(late, timeout=self._kill_grace)
+        for slot in self._slots:
+            if slot.reader is not None:
+                slot.reader.cancel()
+            if slot.poller is not None:
+                slot.poller.cancel()
+                slot.poller = None
+            self._close_channel(slot)
+            if slot.pidfd is not None:
+                slot.loop.remove_reader(slot.pidfd)
+                os.close(slot.pidfd)
+                slot.pidfd = None
+        self._running = False
+
+
+def _try_reap(pid: int) -> int | None:
+    """The exit code of ``pid`` if it has exited, without blocking."""
+    done, status = os.waitpid(pid, os.WNOHANG)
+    return os.waitstatus_to_exitcode(status) if done else None
+
+
+def _describe(code: int) -> str:
+    if code < 0:
+        try:
+            return f"signal {signal.Signals(-code).name}"
+        except ValueError:
+            return f"signal {-code}"
+    return f"status {code}"
+
+
+def _port(msg: dict[str, object], key: str) -> int | None:
+    value = msg.get(key)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return None
+    return value
+
+
+def _int(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError("seq must be an integer")
+    return value
+
+
+def _mapping(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("stats must be an object")
+    return value

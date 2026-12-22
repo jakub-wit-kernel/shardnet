@@ -37,7 +37,7 @@ __all__ = ["reset_after_fork", "run_worker_process", "serve_worker"]
 log = get_logger("runtime")
 
 
-def reset_after_fork(inherited: Iterable[socket.socket] = ()) -> None:
+def reset_after_fork(inherited: Iterable[socket.socket | int] = ()) -> None:
     """Make a just-forked child safe to start its own event loop.
 
     - The parent's loop still counts as running in this thread (3.12+
@@ -48,18 +48,19 @@ def reset_after_fork(inherited: Iterable[socket.socket] = ()) -> None:
       and look like the parent's own.
     - SIGINT is ignored: a terminal's Ctrl-C reaches the whole process
       group, and the supervisor decides how its workers stop.
-    - ``inherited`` sockets (the supervisor's ends of other workers'
-      channels) are closed, or a worker would keep a sibling's channel
-      open after the supervisor died. They are detached first so the
-      parent's socket objects can never close a reused descriptor.
+    - ``inherited`` sockets and descriptors (the supervisor's ends of
+      other workers' channels, its pidfds) are closed, or a worker would
+      keep a sibling's channel open after the supervisor died. Sockets
+      are detached first so the parent's socket objects can never close
+      a reused descriptor.
     """
     asyncio.events._set_running_loop(None)
     signal.set_wakeup_fd(-1)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    for sock in inherited:
+    for item in inherited:
         with contextlib.suppress(OSError):
-            fd = sock.detach()
+            fd = item if isinstance(item, int) else item.detach()
             if fd >= 0:
                 os.close(fd)
 
