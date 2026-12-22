@@ -177,3 +177,13 @@ async def test_blocked_client_resumes_pipeline() -> None:
         assert await c.read() == b"PONG"
         error = await c.call("BLPOP", "q", "-1")
         assert isinstance(error, ReplyError)
+
+
+def test_swapdb_wakes_clients_blocked_on_the_arriving_database(h: Harness) -> None:
+    waiter = Inbox(h)
+    assert h("BLPOP", "q", "0", session=waiter.session) is BLOCKED
+    h.ok("SELECT", "1")
+    h.ok("RPUSH", "q", "job")
+    h.ok("SWAPDB", "0", "1")
+    assert waiter.replies == [[b"q", b"job"]]
+    assert not waiter.session.blocked

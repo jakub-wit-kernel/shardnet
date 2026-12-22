@@ -416,9 +416,21 @@ class Engine(KeyspaceEvents):
     def flushed(self, db: Database) -> None:
         if self.persistence.jobs:
             self.persistence.flushed(db.index)
+        self._touch_existing(db)
+
+    def _touch_existing(self, db: Database) -> None:
         for index, key in list(self.watchers):
             if index == db.index and db.exists(key):
                 self._touch_watchers(index, key)
+
+    def swapped(self, a: Database, b: Database) -> None:
+        # Watched keys that exist now changed too, and blocked clients may
+        # find their key in the database that just arrived.
+        for db in (a, b):
+            self._touch_existing(db)
+            for index, key in list(self.blocking.waiting):
+                if index == db.index and db.exists(key):
+                    self.blocking.signal(index, key)
 
     def expired(self, db: Database, key: bytes) -> None:
         self.propagate(db.index, [[b"DEL", key]])

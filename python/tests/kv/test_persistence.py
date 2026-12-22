@@ -151,6 +151,8 @@ def random_command(rng: random.Random) -> list[object]:
             ["RENAME", k, k2],
             ["COPY", k, k2, "REPLACE"],
             ["SELECT", rng.randrange(3)],
+            ["MOVE", k, rng.randrange(3)],
+            ["SWAPDB", 0, 1] if rng.random() < 0.1 else ["DBSIZE"],
             ["FLUSHDB"] if rng.random() < 0.05 else ["PING"],
         ]
     )

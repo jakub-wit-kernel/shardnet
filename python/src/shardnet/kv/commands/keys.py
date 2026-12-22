@@ -288,6 +288,44 @@ def renamenx(s: Session, argv: list[bytes]) -> Any:
     return 1
 
 
+def _db_arg(
+    s: Session, arg: bytes, invalid: str = "ERR value is not an integer or out of range"
+) -> Database:
+    try:
+        index = parse_int(arg)
+    except ReplyError:
+        raise ReplyError(invalid) from None
+    if not 0 <= index < len(s.engine.keyspace.dbs):
+        raise ReplyError("ERR DB index is out of range")
+    return s.engine.keyspace.dbs[index]
+
+
+@command("move", 3, "write fast", keys=(1, 1, 1))
+def move(s: Session, argv: list[bytes]) -> Any:
+    key = argv[1]
+    target = _db_arg(s, argv[2])
+    if target is s.db:
+        raise ReplyError("ERR source and destination objects are the same")
+    entry = s.db.lookup(key, touch=False)
+    if entry is None or target.exists(key):
+        return 0
+    when = s.db.get_expire(key)
+    s.db.delete(key)
+    target.set(key, entry.value)
+    if when is not None:
+        target.set_expire(key, when)
+    return 1
+
+
+@command("swapdb", 3, "write fast")
+def swapdb(s: Session, argv: list[bytes]) -> Any:
+    a = _db_arg(s, argv[1], "ERR invalid first DB index")
+    b = _db_arg(s, argv[2], "ERR invalid second DB index")
+    if a is not b:
+        s.engine.keyspace.swap(a, b)
+    return OK
+
+
 @command("copy", -3, "write denyoom", keys=(1, 2, 1))
 def copy(s: Session, argv: list[bytes]) -> Any:
     src, dst = argv[1], argv[2]
@@ -300,10 +338,7 @@ def copy(s: Session, argv: list[bytes]) -> Any:
             replace = True
             i += 1
         elif opt == b"DB" and i + 1 < len(argv):
-            index = parse_int(argv[i + 1])
-            if not 0 <= index < len(s.engine.keyspace.dbs):
-                raise ReplyError("ERR DB index is out of range")
-            target = s.engine.keyspace.dbs[index]
+            target = _db_arg(s, argv[i + 1])
             i += 2
         else:
             raise ReplyError(SYNTAX)

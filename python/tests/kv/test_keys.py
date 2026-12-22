@@ -5,6 +5,7 @@ from collections import deque
 
 import pytest
 
+from shardnet.kv.resp import NULL_ARRAY
 from shardnet.kv.zset import ZSet
 
 from .conftest import Harness, ManualClock
@@ -269,3 +270,48 @@ def test_flushdb_flushall(h: Harness) -> None:
     assert h.engine.keyspace.key_count() == 0
     assert h.err("FLUSHALL", "NOW") == "ERR syntax error"
     assert h.err("FLUSHDB", "ASYNC", "SYNC") == "ERR syntax error"
+
+
+def test_move(h: Harness, clock: ManualClock) -> None:
+    h.ok("SET", "k", "v", "PX", "5000")
+    assert h("MOVE", "k", "3") == 1
+    assert h("EXISTS", "k") == 0
+    h.ok("SELECT", "3")
+    assert h("GET", "k") == b"v"
+    assert h("PTTL", "k") == 5000
+    assert h("MOVE", "missing", "0") == 0
+    h.ok("SELECT", "0")
+    h.ok("SET", "k", "other")
+    h.ok("SELECT", "3")
+    assert h("MOVE", "k", "0") == 0
+    assert h.err("MOVE", "k", "3") == "ERR source and destination objects are the same"
+    assert h.err("MOVE", "k", "16") == "ERR DB index is out of range"
+    assert h.err("MOVE", "k", "x") == "ERR value is not an integer or out of range"
+
+
+def test_swapdb(h: Harness) -> None:
+    h.ok("SET", "a", "in0", "EX", "100")
+    h.ok("SELECT", "1")
+    h.ok("RPUSH", "b", "in1")
+    assert h("SWAPDB", "0", "1") == b"OK"
+    assert h("GET", "a") == b"in0"
+    assert h("TTL", "a") == 100
+    assert h("EXISTS", "b") == 0
+    h.ok("SELECT", "0")
+    assert h("LRANGE", "b", "0", "-1") == [b"in1"]
+    assert h("SWAPDB", "2", "2") == b"OK"
+    assert h.err("SWAPDB", "x", "1") == "ERR invalid first DB index"
+    assert h.err("SWAPDB", "1", "x") == "ERR invalid second DB index"
+    assert h.err("SWAPDB", "0", "99") == "ERR DB index is out of range"
+
+
+def test_swapdb_invalidates_watches_on_both_sides(h: Harness) -> None:
+    other = h.new_session()
+    h.ok("SELECT", "1")
+    h.ok("SET", "x", "1")
+    h.ok("SELECT", "0")
+    h.ok("WATCH", "x")
+    h("SWAPDB", "0", "1", session=other)
+    h.ok("MULTI")
+    h.ok("GET", "x")
+    assert h("EXEC") is NULL_ARRAY

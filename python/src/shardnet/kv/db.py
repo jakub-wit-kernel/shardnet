@@ -149,7 +149,10 @@ class KeyspaceEvents:
         """``key`` was removed because its TTL passed."""
 
     def flushed(self, db: Database) -> None:
-        """Every key of ``db`` is about to be removed."""
+        """Every key of ``db`` is about to be removed (or swapped away)."""
+
+    def swapped(self, a: Database, b: Database) -> None:
+        """``a`` and ``b`` just exchanged their contents (SWAPDB)."""
 
 
 class Database:
@@ -366,6 +369,17 @@ class Keyspace:
                 self.used_memory += mem - entry.mem
                 entry.mem = mem
         self._touched.clear()
+
+    def swap(self, a: Database, b: Database) -> None:
+        """Exchange the contents of two databases, TTLs included."""
+        self.events.flushed(a)
+        self.events.flushed(b)
+        # Pending re-estimates are keyed by database index: apply them first.
+        self.settle()
+        a.data, b.data = b.data, a.data
+        a.expires, b.expires = b.expires, a.expires
+        self.dirty += 1
+        self.events.swapped(a, b)
 
     def key_count(self) -> int:
         return sum(len(db) for db in self.dbs)
