@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
@@ -79,13 +80,17 @@ class RawClient:
 async def running_server(
     config: KVConfig | None = None, engine: Engine | None = None
 ) -> AsyncIterator[KVServer]:
-    cfg = config or KVConfig(host="127.0.0.1", port=0)
-    server = KVServer(cfg, engine)
-    await server.start()
-    try:
-        yield server
-    finally:
-        await server.stop(drain=1.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = config or KVConfig(host="127.0.0.1", port=0)
+        if cfg.dir == ".":
+            # Never read or write data files in the working directory.
+            cfg.dir = tmp
+        server = KVServer(cfg, engine)
+        await server.start()
+        try:
+            yield server
+        finally:
+            await server.stop(drain=1.0)
 
 
 @asynccontextmanager
