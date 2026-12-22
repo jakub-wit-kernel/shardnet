@@ -13,8 +13,11 @@ malformed reply, the peer going away. A caller that gives up waiting
 (cancellation) is different: its future is cancelled, its reply is
 still read and dropped, and the order stays intact.
 
-Out-of-band frames (RESP3 pushes) never consume a future; they go to
-the ``on_push`` callback, which the reader awaits.
+Out-of-band frames, RESP3 pushes and pub/sub messages, never consume a
+future. :class:`PubSub` owns a dedicated connection and puts messages on
+a bounded queue; when the consumer falls behind, the reader stops
+reading the socket, TCP pushes back, and it is the server that decides
+when a subscriber is too slow, as it would for any other client.
 """
 
 from __future__ import annotations
@@ -22,7 +25,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Final
 
 from shardnet.common.errors import ProtocolError
@@ -30,9 +34,19 @@ from shardnet.common.errors import ProtocolError
 from .parser import RespParser
 from .resp import Push, ReplyError, encode_command
 
-__all__ = ["KVClient", "Pipeline"]
+__all__ = ["KVClient", "Message", "Pipeline", "PubSub"]
 
 _READ_SIZE: Final = 64 * 1024
+_EVENT_KINDS: Final = frozenset(
+    {
+        b"message",
+        b"pmessage",
+        b"subscribe",
+        b"unsubscribe",
+        b"psubscribe",
+        b"punsubscribe",
+    }
+)
 
 
 class KVClient:
@@ -209,6 +223,10 @@ class KVClient:
     def pipeline(self) -> Pipeline:
         return Pipeline(self)
 
+    async def pubsub(self, *, max_queue: int = 1024) -> PubSub:
+        """A :class:`PubSub` on a new connection with the same settings."""
+        return await PubSub.connect(max_queue=max_queue, **self._params)
+
     async def close(self) -> None:
         """Close the connection; pending commands fail with ConnectionError."""
         self._read_task.cancel()
@@ -250,3 +268,154 @@ class Pipeline:
         if not commands:
             return []
         return await self.client.execute_many(commands, raise_on_error=raise_on_error)
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    """A published message; ``pattern`` is set for PSUBSCRIBE matches."""
+
+    channel: bytes
+    data: bytes
+    pattern: bytes | None = None
+
+
+_CLOSED: Final = object()
+
+
+class PubSub:
+    """Subscriptions on a dedicated connection.
+
+    ``subscribe`` and friends return once the server confirmed every
+    channel. Messages are read with :meth:`get_message` or ``async for``.
+    """
+
+    def __init__(self, max_queue: int = 1024) -> None:
+        self.channels: set[bytes] = set()
+        self.patterns: set[bytes] = set()
+        self._queue: asyncio.Queue[Any] = asyncio.Queue(max_queue)
+        self._confirm: dict[tuple[bytes, bytes], list[asyncio.Future[None]]] = {}
+        self._client: KVClient | None = None
+        self._close_marker: asyncio.Task[None] | None = None
+
+    @classmethod
+    async def connect(cls, *, max_queue: int = 1024, **params: Any) -> PubSub:
+        self = cls(max_queue)
+        self._client = await KVClient.connect(
+            on_push=self._on_event, is_push=_is_event, **params
+        )
+        self._client._read_task.add_done_callback(self._lost)
+        return self
+
+    @property
+    def client(self) -> KVClient:
+        if self._client is None:
+            raise ConnectionError("not connected")
+        return self._client
+
+    async def _on_event(self, frame: Any) -> None:
+        kind = bytes(frame[0]).lower()
+        if kind == b"message":
+            await self._queue.put(Message(frame[1], frame[2]))
+        elif kind == b"pmessage":
+            await self._queue.put(Message(frame[2], frame[3], frame[1]))
+        else:
+            name = frame[1] if frame[1] is not None else b""
+            target = self.patterns if kind.startswith(b"p") else self.channels
+            if kind.endswith(b"unsubscribe"):
+                target.discard(name)
+            else:
+                target.add(name)
+            for fut in self._confirm.pop((kind, name), ()):
+                if not fut.done():
+                    fut.set_result(None)
+
+    def _lost(self, _: object) -> None:
+        for futures in self._confirm.values():
+            for fut in futures:
+                if not fut.done():
+                    fut.set_exception(ConnectionError("connection lost"))
+        self._confirm.clear()
+        # Behind any queued messages, waiting for room if the queue is full.
+        self._close_marker = asyncio.ensure_future(self._queue.put(_CLOSED))
+
+    async def _request(self, kind: bytes, names: Sequence[bytes | str]) -> None:
+        if not names:
+            return
+        loop = asyncio.get_running_loop()
+        waits = []
+        for name in names:
+            key = (kind, name.encode() if isinstance(name, str) else name)
+            fut = loop.create_future()
+            self._confirm.setdefault(key, []).append(fut)
+            waits.append(fut)
+        self.client.send([[kind.upper(), *names]], expect=False)
+        async with asyncio.timeout(self.client.command_timeout):
+            await asyncio.gather(*waits)
+
+    async def subscribe(self, *channels: bytes | str) -> None:
+        if not channels:
+            raise ValueError("subscribe needs at least one channel")
+        await self._request(b"subscribe", channels)
+
+    async def psubscribe(self, *patterns: bytes | str) -> None:
+        if not patterns:
+            raise ValueError("psubscribe needs at least one pattern")
+        await self._request(b"psubscribe", patterns)
+
+    async def unsubscribe(self, *channels: bytes | str) -> None:
+        """Leave ``channels``, or every channel when none are given."""
+        await self._request(b"unsubscribe", channels or sorted(self.channels))
+
+    async def punsubscribe(self, *patterns: bytes | str) -> None:
+        await self._request(b"punsubscribe", patterns or sorted(self.patterns))
+
+    async def ping(self, message: bytes | str | None = None) -> Any:
+        args = ["PING"] if message is None else ["PING", message]
+        return await self.client.execute(*args)
+
+    # A timeout argument, not asyncio.timeout(): a quiet channel is normal,
+    # so "no message yet" is a result here rather than an exception.
+    async def get_message(self, timeout: float | None = None) -> Message | None:  # noqa: ASYNC109
+        """The next message; None on timeout. Raises once disconnected."""
+        try:
+            async with asyncio.timeout(timeout):
+                item = await self._queue.get()
+        except TimeoutError:
+            return None
+        if item is _CLOSED:
+            # Keep the marker for any other reader.
+            self._queue.put_nowait(_CLOSED)
+            raise ConnectionError("pub/sub connection closed")
+        message: Message = item
+        return message
+
+    async def __aiter__(self) -> AsyncIterator[Message]:
+        while True:
+            try:
+                message = await self.get_message()
+            except ConnectionError:
+                return
+            if message is not None:
+                yield message
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+
+    async def __aenter__(self) -> PubSub:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+
+def _is_event(value: Any) -> bool:
+    # RESP3 pushes, or the plain arrays RESP2 uses for the same frames.
+    if isinstance(value, Push):
+        return True
+    return (
+        isinstance(value, list)
+        and len(value) >= 3
+        and isinstance(value[0], bytes)
+        and value[0].lower() in _EVENT_KINDS
+    )

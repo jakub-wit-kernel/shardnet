@@ -7,7 +7,8 @@ from collections.abc import AsyncIterator
 import pytest
 
 from shardnet.common.errors import ProtocolError
-from shardnet.kv.client import KVClient
+from shardnet.kv.client import KVClient, Message, PubSub
+from shardnet.kv.config import KVConfig
 from shardnet.kv.resp import ReplyError
 from shardnet.kv.server import KVServer
 
@@ -120,3 +121,65 @@ async def test_malformed_reply_closes_the_client() -> None:
             await c.execute("PING")
         assert c.closed
         await asyncio.wait_for(done.wait(), TIMEOUT)
+
+
+@pytest.mark.parametrize("protocol", [2, 3])
+async def test_pubsub(client: KVClient, protocol: int) -> None:
+    async with await KVClient.connect(
+        port=client._params["port"], protocol=protocol
+    ) as c:
+        ps = await c.pubsub()
+    async with ps:
+        await ps.subscribe("news", "sport")
+        await ps.psubscribe("w*")
+        assert ps.channels == {b"news", b"sport"}
+        assert ps.patterns == {b"w*"}
+        assert await client.execute("PUBLISH", "news", "hello") == 1
+        assert await client.execute("PUBLISH", "weather", "rain") == 1
+        assert await ps.get_message(TIMEOUT) == Message(b"news", b"hello")
+        assert await ps.get_message(TIMEOUT) == Message(b"weather", b"rain", b"w*")
+        assert await ps.ping() == ([b"pong", b""] if protocol == 2 else b"PONG")
+        await ps.unsubscribe("news")
+        assert ps.channels == {b"sport"}
+        await ps.unsubscribe()
+        await ps.punsubscribe()
+        assert not ps.channels
+        assert not ps.patterns
+        assert await client.execute("PUBLISH", "sport", "x") == 0
+        assert await ps.get_message(0.01) is None
+        with pytest.raises(ValueError, match="at least one channel"):
+            await ps.subscribe()
+
+
+async def test_pubsub_iteration_ends_on_disconnect(
+    client: KVClient, server: KVServer
+) -> None:
+    ps = await PubSub.connect(port=server.port)
+    await ps.subscribe("c")
+    for i in range(3):
+        await client.execute("PUBLISH", "c", str(i))
+    await client.execute("CLIENT", "KILL", "TYPE", "pubsub")
+    received = [m.data async for m in ps]
+    assert received == [b"0", b"1", b"2"]
+    with pytest.raises(ConnectionError):
+        await ps.get_message()
+    await ps.close()
+
+
+async def test_slow_subscriber_is_disconnected_by_the_server() -> None:
+    config = KVConfig(
+        port=0, client_output_buffer_limit="normal 0 0 0 pubsub 256kb 0 0"
+    )
+    async with running_server(config) as server:
+        ps = await PubSub.connect(port=server.port, max_queue=1)
+        await ps.subscribe("firehose")
+        async with await KVClient.connect(port=server.port) as pub:
+            payload = b"x" * 65536
+            for _ in range(400):
+                if not await pub.execute("PUBLISH", "firehose", payload):
+                    break
+            await eventually(lambda: server.engine.stats.output_limit_disconnects == 1)
+            assert await pub.execute("PUBSUB", "NUMSUB", "firehose") == [b"firehose", 0]
+        drained = [m async for m in ps]
+        assert 0 < len(drained) < 400
+        await ps.close()
