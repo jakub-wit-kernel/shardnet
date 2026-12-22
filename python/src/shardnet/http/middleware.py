@@ -18,14 +18,23 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable
 
 from shardnet.common.log import get_logger
 
 from .errors import HttpError
+from .headers import Headers
 from .message import Handler, Request, Response
 
-__all__ = ["Middleware", "access_log", "chain", "request_id", "timing"]
+__all__ = [
+    "Middleware",
+    "access_log",
+    "add_vary",
+    "chain",
+    "cors",
+    "request_id",
+    "timing",
+]
 
 Middleware = Callable[[Request, Handler], Awaitable[Response]]
 
@@ -147,6 +156,100 @@ def access_log(logger: logging.Logger | None = None) -> Middleware:
             emit(request, response.status, len(response.body), start)
         else:
             response.stream = counted(response.stream, request, response.status, start)
+        return response
+
+    return mw
+
+
+def add_vary(headers: Headers, *names: str) -> None:
+    """Add ``names`` to the Vary header, once each, keeping existing ones."""
+    present = headers.get_list("vary")
+    if "*" in present:
+        return
+    missing = [n for n in names if n.lower() not in present]
+    if missing:
+        headers.set("Vary", ", ".join([*headers.getall("vary"), *missing]))
+
+
+def cors(
+    *,
+    allow_origins: Iterable[str] = ("*",),
+    allow_methods: Iterable[str] = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"),
+    allow_headers: Iterable[str] = (),
+    expose_headers: Iterable[str] = (),
+    allow_credentials: bool = False,
+    max_age: int | None = 600,
+) -> Middleware:
+    """Cross-Origin Resource Sharing, including preflight requests.
+
+    ``allow_origins`` lists exact origins (``https://app.example``) or
+    ``*``. With credentials allowed, a wildcard echoes the caller's origin
+    instead, because browsers reject ``*`` on credentialed requests.
+    ``allow_headers`` may be ``("*",)`` to accept any request header.
+    A preflight asking for a method or header outside the policy gets
+    403 without CORS headers, which the browser reports as a failure.
+    """
+    origins = {o.rstrip("/") for o in allow_origins}
+    any_origin = "*" in origins
+    methods = sorted({m.upper() for m in allow_methods})
+    header_names = {h.lower() for h in allow_headers}
+    any_header = "*" in header_names
+    exposed = ", ".join(expose_headers)
+
+    def allowed_origin(origin: str) -> str | None:
+        if any_origin:
+            return origin if allow_credentials else "*"
+        return origin if origin in origins else None
+
+    def decorate(headers: Headers, value: str) -> None:
+        headers.set("Access-Control-Allow-Origin", value)
+        if allow_credentials:
+            headers.set("Access-Control-Allow-Credentials", "true")
+        if value != "*":
+            add_vary(headers, "Origin")
+
+    def preflight(request: Request, origin: str) -> Response:
+        method = (request.headers.get("access-control-request-method") or "").upper()
+        wanted = request.headers.get_list("access-control-request-headers")
+        value = allowed_origin(origin)
+        refused = value is None or method not in methods
+        if not any_header and any(h not in header_names for h in wanted):
+            refused = True
+        if refused or value is None:
+            response = Response(b"CORS preflight rejected\n", status=403)
+            add_vary(response.headers, "Origin")
+            return response
+        response = Response(b"", status=204)
+        decorate(response.headers, value)
+        response.headers.set("Access-Control-Allow-Methods", ", ".join(methods))
+        if wanted:
+            response.headers.set("Access-Control-Allow-Headers", ", ".join(wanted))
+        if max_age is not None:
+            response.headers.set("Access-Control-Max-Age", str(max_age))
+        add_vary(
+            response.headers,
+            "Access-Control-Request-Method",
+            "Access-Control-Request-Headers",
+        )
+        return response
+
+    async def mw(request: Request, call_next: Handler) -> Response:
+        origin = request.headers.get("origin")
+        if not origin:
+            return await call_next(request)
+        if (
+            request.method == "OPTIONS"
+            and "access-control-request-method" in request.headers
+        ):
+            return preflight(request, origin)
+        response = await call_next(request)
+        value = allowed_origin(origin)
+        if value is None:
+            add_vary(response.headers, "Origin")
+            return response
+        decorate(response.headers, value)
+        if exposed:
+            response.headers.set("Access-Control-Expose-Headers", exposed)
         return response
 
     return mw
