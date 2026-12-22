@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""``IdleList`` ordering and expiry, independent of any loop."""
+
 from __future__ import annotations
 
 from shardnet.runtime.idle import IdleList

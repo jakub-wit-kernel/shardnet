@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The supervisor's JSON-lines control channel."""
+
 from __future__ import annotations
 
 import asyncio

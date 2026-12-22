@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""``shardnet echo`` settings: defaults, file, environment and flags."""
+
 from __future__ import annotations
 
 from pathlib import Path

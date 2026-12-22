@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The ``/metrics`` endpoint over real sockets, including bad clients."""
+
 from __future__ import annotations
 
 import asyncio

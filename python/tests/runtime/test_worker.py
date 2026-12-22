@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""A single ``Worker`` serving real sockets."""
+
 from __future__ import annotations
 
 import asyncio

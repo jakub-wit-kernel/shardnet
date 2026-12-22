@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Counters, gauges, histograms and the 0.0.4 text format."""
+
 from __future__ import annotations
 
 import math

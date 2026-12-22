@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""``RuntimeConfig`` defaults and the checks it shares with ``sn_server_create``."""
+
 from __future__ import annotations
 
 from typing import Any

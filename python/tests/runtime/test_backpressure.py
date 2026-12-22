@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Output backpressure: reads pause at the high-water mark, resume at half."""
+
 from __future__ import annotations
 
 import asyncio

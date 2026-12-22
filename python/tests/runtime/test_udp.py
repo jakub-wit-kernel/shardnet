@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""UDP datagrams: size limit, shedding and send failures."""
+
 from __future__ import annotations
 
 import asyncio

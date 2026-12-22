@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The public names of ``shardnet.runtime`` and its docstring example."""
+
 from __future__ import annotations
 
 import asyncio

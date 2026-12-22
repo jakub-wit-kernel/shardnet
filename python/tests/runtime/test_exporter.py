@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""``RuntimeExporter``: worker stats as Prometheus series."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

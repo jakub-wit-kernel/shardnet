@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The in-process ``Server``: several workers on one event loop."""
+
 from __future__ import annotations
 
 import asyncio

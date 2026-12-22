@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""``RuntimeService``: stats logging and the metrics endpoint around a runtime."""
+
 from __future__ import annotations
 
 import io

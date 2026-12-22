@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Idle timeouts: the per-worker sweep and its single timer."""
+
 from __future__ import annotations
 
 import asyncio

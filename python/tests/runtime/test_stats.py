@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""``Stats`` and ``WorkerReport``: fields, sums and the wire form."""
+
 from __future__ import annotations
 
 import pytest
