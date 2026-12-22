@@ -9,6 +9,7 @@ from shardnet.runtime.metrics import (
     CONTENT_TYPE,
     Counter,
     Gauge,
+    Histogram,
     MetricFamily,
     Registry,
     Sample,
@@ -175,3 +176,107 @@ def test_family_names_must_be_unique_across_collectors() -> None:
 def test_unknown_kind_is_rejected() -> None:
     with pytest.raises(ValueError, match="unknown metric type"):
         render([MetricFamily("x", "meter", "", [])])
+
+
+# ---- histograms -------------------------------------------------------------
+
+
+def test_histogram_exposition_with_exact_small_values() -> None:
+    reg = Registry()
+    h = Histogram(
+        "batch_size", "Items per batch.", buckets=[1, 5, 10], unit=1, registry=reg
+    )
+    for v in (0, 1, 2, 5, 7, 30):
+        h.observe(v)
+    assert reg.render() == (
+        "# HELP batch_size Items per batch.\n"
+        "# TYPE batch_size histogram\n"
+        'batch_size_bucket{le="1"} 2\n'
+        'batch_size_bucket{le="5"} 4\n'
+        'batch_size_bucket{le="10"} 5\n'
+        'batch_size_bucket{le="+Inf"} 6\n'
+        "batch_size_sum 45\n"
+        "batch_size_count 6\n"
+    )
+
+
+def test_histogram_labels_put_le_last() -> None:
+    reg = Registry()
+    h = Histogram("lat_seconds", "x", ["worker"], buckets=[0.1], registry=reg)
+    h.labels("3").observe(0.05)
+    text = reg.render()
+    assert 'lat_seconds_bucket{worker="3",le="0.1"} 1\n' in text
+    assert 'lat_seconds_bucket{worker="3",le="+Inf"} 1\n' in text
+    assert 'lat_seconds_count{worker="3"} 1\n' in text
+
+
+def test_histogram_in_seconds_with_microsecond_resolution() -> None:
+    h = Histogram("lat_seconds", "x")
+    for ms in range(1, 101):
+        h.observe(ms / 1000)
+    child = h.labels()
+    assert child.count == 100
+    assert child.sum == pytest.approx(5.05, rel=1e-6)
+    assert child.percentile(50) == pytest.approx(0.050, rel=0.04)
+    assert child.percentile(99) == pytest.approx(0.099, rel=0.04)
+    counts = dict(zip(h.buckets, child.cumulative(h.buckets), strict=True))
+    assert counts[0.001] == 1
+    assert counts[0.01] == pytest.approx(10, abs=1)
+    assert counts[0.1] == 100
+    assert counts[10.0] == 100
+
+
+def test_cumulative_counts_never_decrease() -> None:
+    h = Histogram("x_seconds", "x")
+    for i in range(1, 2000):
+        h.observe(i * 0.00731)
+    counts = h.labels().cumulative(h.buckets)
+    assert counts == sorted(counts)
+    assert counts[-1] <= 1999
+
+
+def test_histograms_from_workers_merge_exactly() -> None:
+    from shardnet.common.histogram import Histogram as LogLinear
+
+    total = Histogram("lat_seconds", "x")
+    parts = [LogLinear([100, 200]), LogLinear([300])]
+    for part in parts:
+        total.merge(LogLinear.from_dict(part.to_dict()))
+    child = total.labels()
+    assert child.count == 3
+    assert child.sum == pytest.approx(600e-6)
+
+
+def test_time_observes_elapsed_seconds() -> None:
+    h = Histogram("op_seconds", "x")
+    with h.time():
+        pass
+    assert h.labels().count == 1
+    assert 0 <= h.labels().sum < 1
+
+
+@pytest.mark.parametrize("value", [-1.0, math.nan, math.inf])
+def test_histogram_rejects_bad_observations(value: float) -> None:
+    with pytest.raises(ValueError, match="cannot observe"):
+        Histogram("h", "x").observe(value)
+
+
+@pytest.mark.parametrize(
+    ("buckets", "match"),
+    [
+        ([], "non-empty"),
+        ([1, math.inf], "finite"),
+        ([2, 1], "increase"),
+        ([1, 1], "increase"),
+    ],
+)
+def test_histogram_bucket_validation(buckets: list[float], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        Histogram("h", "x", buckets=buckets)
+
+
+def test_histogram_reserves_le() -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        Histogram("h", "x", ["le"])
+    with pytest.raises(ValueError, match="unit"):
+        Histogram("h", "x", unit=0)

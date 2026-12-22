@@ -8,6 +8,11 @@ is how figures owned by someone else (a worker's
 :class:`~shardnet.runtime.stats.Stats`) are exported without copying
 them into metric objects on every change.
 
+:class:`Histogram` wraps the log-linear
+:class:`shardnet.common.histogram.Histogram`, so series from different
+worker processes merge exactly and percentiles stay available; the
+Prometheus ``le`` buckets are derived from it at scrape time.
+
 Metrics are updated from one event loop and need no locking. The number
 of label combinations per metric is capped (``max_series``), so a label
 fed from peer-controlled data cannot grow memory without bound.
@@ -15,15 +20,22 @@ fed from peer-controlled data cannot grow memory without bound.
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from typing import Generic, NamedTuple, TypeVar
+
+from shardnet.common.histogram import Histogram as LogLinearHistogram
 
 __all__ = [
     "CONTENT_TYPE",
+    "DEFAULT_BUCKETS",
     "Counter",
     "Gauge",
+    "Histogram",
     "MetricFamily",
     "Registry",
     "Sample",
@@ -35,6 +47,12 @@ CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _NAME_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _LABEL_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 _KINDS = ("counter", "gauge", "histogram", "summary", "untyped")
+
+DEFAULT_BUCKETS = (
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+)  # fmt: skip
+"""Latency buckets in seconds, from half a millisecond to ten seconds."""
 
 
 class Sample(NamedTuple):
@@ -217,6 +235,126 @@ class Gauge(_Metric[GaugeChild]):
 
     def collect(self) -> MetricFamily:
         samples = [Sample(self.name, labels, c.value) for labels, c in self._series()]
+        return MetricFamily(self.name, self.kind, self.help, samples)
+
+
+class HistogramChild:
+    """One histogram series: a log-linear histogram of scaled integers.
+
+    Observations are recorded as ``round(value / unit)``, so ``unit`` is
+    the resolution (a microsecond by default, for values in seconds).
+    """
+
+    __slots__ = ("hist", "unit")
+
+    def __init__(self, unit: float) -> None:
+        self.hist = LogLinearHistogram()
+        self.unit = unit
+
+    def observe(self, value: float) -> None:
+        if not value >= 0 or math.isinf(value):
+            raise ValueError(f"cannot observe {value!r}")
+        self.hist.record(round(value / self.unit))
+
+    def merge(self, other: LogLinearHistogram) -> None:
+        """Fold in a histogram recorded elsewhere with the same unit."""
+        self.hist.merge(other)
+
+    @contextmanager
+    def time(self) -> Iterator[None]:
+        """Observe the duration of the ``with`` block in seconds."""
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.observe(time.perf_counter() - started)
+
+    @property
+    def count(self) -> int:
+        return self.hist.total
+
+    @property
+    def sum(self) -> float:
+        return self.hist.sum * self.unit
+
+    def percentile(self, p: float) -> float:
+        return self.hist.percentile(p) * self.unit
+
+    def cumulative(self, bounds: Sequence[float]) -> list[int]:
+        """Samples at or below each bound, as Prometheus ``le`` buckets.
+
+        A log-linear bucket counts toward the first bound at or above its
+        lowest value, so a sample may land up to one bucket width (about
+        3%) below its true bound; values under 32 units are exact.
+        """
+        counts = [0] * len(bounds)
+        i = 0
+        for low, _, n in self.hist.buckets():
+            while i < len(bounds) and low * self.unit > bounds[i]:
+                i += 1
+            if i == len(bounds):
+                break
+            counts[i] += n
+        running = 0
+        for i, n in enumerate(counts):
+            running += n
+            counts[i] = running
+        return counts
+
+
+class Histogram(_Metric[HistogramChild]):
+    """Distribution of observations, exported with cumulative buckets."""
+
+    kind = "histogram"
+    _reserved_labels = ("le",)
+
+    def __init__(
+        self,
+        name: str,
+        help: str,
+        labelnames: Sequence[str] = (),
+        *,
+        buckets: Sequence[float] = DEFAULT_BUCKETS,
+        unit: float = 1e-6,
+        registry: Registry | None = None,
+        max_series: int = 10_000,
+    ) -> None:
+        bounds = tuple(float(b) for b in buckets)
+        if not bounds or any(not math.isfinite(b) for b in bounds):
+            raise ValueError("histogram buckets must be finite and non-empty")
+        if any(a >= b for a, b in itertools.pairwise(bounds)):
+            raise ValueError("histogram buckets must increase strictly")
+        if not unit > 0:
+            raise ValueError("histogram unit must be positive")
+        self.buckets = bounds
+        self.unit = unit
+        super().__init__(
+            name, help, labelnames, registry=registry, max_series=max_series
+        )
+
+    def _new_child(self) -> HistogramChild:
+        return HistogramChild(self.unit)
+
+    def observe(self, value: float) -> None:
+        self._default().observe(value)
+
+    def time(self) -> AbstractContextManager[None]:
+        return self._default().time()
+
+    def merge(self, other: LogLinearHistogram) -> None:
+        self._default().merge(other)
+
+    def collect(self) -> MetricFamily:
+        samples: list[Sample] = []
+        for labels, child in self._series():
+            counts = child.cumulative(self.buckets)
+            for bound, n in zip(self.buckets, counts, strict=True):
+                le = (*labels, ("le", format_value(bound)))
+                samples.append(Sample(f"{self.name}_bucket", le, n))
+            inf = (*labels, ("le", "+Inf"))
+            samples.append(Sample(f"{self.name}_bucket", inf, child.count))
+            samples.append(Sample(f"{self.name}_sum", labels, child.sum))
+            samples.append(Sample(f"{self.name}_count", labels, child.count))
         return MetricFamily(self.name, self.kind, self.help, samples)
 
 
