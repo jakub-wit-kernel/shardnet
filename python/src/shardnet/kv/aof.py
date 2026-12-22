@@ -106,7 +106,7 @@ class AofWriter:
         self.path = path
         self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         self.size = os.fstat(self.fd).st_size
-        self._db = db
+        self.db = db
         self._buf = bytearray()
         # Written to the OS but maybe not yet to the disk.
         self.unsynced = False
@@ -117,10 +117,14 @@ class AofWriter:
         """Bytes buffered but not yet written."""
         return len(self._buf)
 
+    def append(self, data: bytes) -> None:
+        """Buffer already-encoded commands (a rewrite's base)."""
+        self._buf += data
+
     def feed(self, db: int, commands: list[list[bytes]]) -> None:
-        if db != self._db:
+        if db != self.db:
             self._buf += encode_command(b"SELECT", db)
-            self._db = db
+            self.db = db
         for argv in commands:
             self._buf += encode_command(*argv)
 

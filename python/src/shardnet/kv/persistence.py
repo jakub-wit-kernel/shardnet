@@ -16,6 +16,15 @@ in time.
 enough, and a server with save points configured saves once more when
 it shuts down, as Redis does.
 
+BGREWRITEAOF compacts the log the same way BGSAVE snapshots: a
+:class:`~shardnet.kv.snapshot.SnapshotJob` in AOF format writes the
+point-in-time dataset to a temporary file while the live AOF keeps
+growing, and every write logged meanwhile is also kept in a bounded
+rewrite buffer. Once the base is written the buffer is appended, mostly
+from a worker thread, the last few commands synchronously, and the file
+is renamed over the old AOF with nothing in between: no write can fall
+into the gap.
+
 With ``appendonly`` the persistence layer is also an engine propagator
 feeding :class:`~shardnet.kv.aof.AofWriter`. At startup an existing AOF
 wins over the snapshot, as it is the more recent record; when the AOF
@@ -61,6 +70,13 @@ log = get_logger("kv")
 BGSAVE_CHUNK_KEYS: Final = 256
 
 BGSAVE_IN_PROGRESS: Final = "ERR Background save already in progress"
+REWRITE_IN_PROGRESS: Final = (
+    "ERR Background append only file rewriting already in progress"
+)
+# Writes buffered during a rewrite before it is abandoned instead.
+REWRITE_BUFFER_LIMIT: Final = 64 * 1024 * 1024
+# Buffered bytes below which the rest is written synchronously at the swap.
+REWRITE_SYNC_TAIL: Final = 1024 * 1024
 
 
 class Persistence:
@@ -82,6 +98,13 @@ class Persistence:
         self.aof_error = ""
         self.aof_base_size = 0
         self._fsync: asyncio.Future[None] | None = None
+        self.aof_rewrites = 0
+        self.last_rewrite_ok = True
+        self._rewrite: asyncio.Task[None] | None = None
+        # Writes logged since the running rewrite began; None when idle.
+        self._rewrite_diff: list[tuple[int, list[list[bytes]]]] | None = None
+        self._rewrite_diff_size = 0
+        self._rewrite_cancel = ""
 
     @property
     def snapshot_path(self) -> Path:
@@ -233,6 +256,12 @@ class Persistence:
                 job.keys_preserved,
             )
 
+    async def wait_rewrite(self) -> None:
+        """Wait for the running AOF rewrite, if any, to finish."""
+        task = self._rewrite
+        if task is not None:
+            await asyncio.shield(task)
+
     async def wait_bgsave(self) -> None:
         """Wait for the running background save, if any, to finish."""
         task = self._bgsave
@@ -264,6 +293,142 @@ class Persistence:
         """Engine propagator: queue logged writes for the AOF."""
         if self.aof is not None:
             self.aof.feed(db_index, commands)
+        if self._rewrite_diff is not None:
+            self._rewrite_diff.append((db_index, commands))
+            self._rewrite_diff_size += sum(len(a) for c in commands for a in c)
+
+    @property
+    def rewrite_in_progress(self) -> bool:
+        return self._rewrite is not None
+
+    def start_rewrite(self) -> None:
+        """Begin BGREWRITEAOF; needs a running event loop."""
+        if self._rewrite is not None:
+            raise ReplyError(REWRITE_IN_PROGRESS)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            raise ReplyError("ERR AOF rewrites need a running event loop") from None
+        path = self.aof_path
+        tmp = path.with_name(f"temp-rewrite-{os.getpid()}-{path.name}")
+        try:
+            tmp.write_bytes(b"")
+            new = AofWriter(tmp)
+        except OSError as e:
+            self.last_rewrite_ok = False
+            raise ReplyError(f"ERR Can't start the AOF rewrite: {e.strerror}") from e
+        job = SnapshotJob(self.engine.keyspace, AofFormat())
+        self.jobs.append(job)
+        self._rewrite_diff = []
+        self._rewrite_diff_size = 0
+        self._rewrite_cancel = ""
+        self._rewrite = loop.create_task(self._run_rewrite(job, new), name="kv-aofrw")
+
+    def _rewrite_stop_reason(self) -> str:
+        if self._stopping:
+            return "shutting down"
+        if self._rewrite_cancel:
+            return self._rewrite_cancel
+        if self._rewrite_diff_size > REWRITE_BUFFER_LIMIT:
+            return "too many writes during the rewrite"
+        return ""
+
+    def _drain_diff(self, new: AofWriter) -> None:
+        for db, commands in self._rewrite_diff or ():
+            new.feed(db, commands)
+        self._rewrite_diff = []
+        self._rewrite_diff_size = 0
+
+    async def _run_rewrite(self, job: SnapshotJob, new: AofWriter) -> None:
+        started = time.monotonic()
+        ok = False
+        try:
+            while not job.done and not self._rewrite_stop_reason():
+                new.append(job.step(BGSAVE_CHUNK_KEYS))
+                await asyncio.to_thread(new.write)
+            new.db = job.last_selected
+            # Catch up with the writes made meanwhile, off the event loop
+            # while there are many of them.
+            while (
+                self._rewrite_diff_size > REWRITE_SYNC_TAIL
+                and not self._rewrite_stop_reason()
+            ):
+                self._drain_diff(new)
+                await asyncio.to_thread(new.write)
+            if not (reason := self._rewrite_stop_reason()):
+                await asyncio.to_thread(new.fsync)
+                reason = self._rewrite_stop_reason()
+            if reason:
+                log.warning("AOF rewrite abandoned: %s", reason)
+            else:
+                # Nothing awaits from here to the swap, so no write can land
+                # between the last drain and the switch to the new file.
+                self._drain_diff(new)
+                new.write()
+                self._swap(new)
+                ok = True
+                log.info(
+                    "AOF rewritten in %.3fs: %d bytes",
+                    time.monotonic() - started,
+                    new.size,
+                )
+        except OSError as e:
+            log.warning("AOF rewrite failed: %s", e)
+        finally:
+            self.jobs.remove(job)
+            self._rewrite = None
+            self._rewrite_diff = None
+            self._rewrite_diff_size = 0
+            if not ok:
+                new.close()
+                new.path.unlink(missing_ok=True)
+        self.last_rewrite_ok = ok
+
+    def _swap(self, new: AofWriter) -> None:
+        path = self.aof_path
+        os.replace(new.path, path)
+        fsync_dir(path.parent)
+        new.path = path
+        # The tail written at the swap has not been fsynced yet.
+        new.unsynced = True
+        self.aof_rewrites += 1
+        old = self.aof
+        if self.engine.config.appendonly:
+            self.aof = new
+            self.aof_base_size = new.size
+        else:
+            # BGREWRITEAOF with the AOF off only leaves the file behind.
+            new.close()
+        if old is not None:
+            # Its buffered writes are in the new file already.
+            self._close_later(old)
+
+    def _close_later(self, aof: AofWriter) -> None:
+        """Close ``aof`` once no background fsync can still be using it."""
+        if self._fsync is not None:
+            self._fsync.add_done_callback(lambda _: aof.close())
+        else:
+            aof.close()
+
+    def appendonly_changed(self) -> None:
+        """CONFIG SET appendonly: start or stop logging."""
+        if self.engine.config.appendonly:
+            if self.aof is None and self._rewrite is None:
+                try:
+                    self.start_rewrite()
+                except ReplyError:
+                    # No event loop (embedded use): write it in the foreground.
+                    self.create_aof()
+            return
+        if self._rewrite is not None:
+            self._rewrite_cancel = "appendonly was turned off"
+        aof = self.aof
+        if aof is not None:
+            self.flush_aof()
+            self.aof = None
+            with contextlib.suppress(OSError):
+                aof.fsync()
+            self._close_later(aof)
 
     def flush_aof(self) -> None:
         """Write buffered AOF data, and fsync it under ``appendfsync always``."""
@@ -311,6 +476,19 @@ class Persistence:
             and time.monotonic() - aof.last_fsync >= 1.0
         ):
             self._fsync_in_background(aof)
+        cfg = self.engine.config
+        if (
+            cfg.auto_aof_rewrite_percentage
+            and self._rewrite is None
+            and not self._stopping
+            and aof.size >= cfg.auto_aof_rewrite_min_size
+        ):
+            base = max(self.aof_base_size, 1)
+            growth = (aof.size - base) * 100 // base
+            if growth >= cfg.auto_aof_rewrite_percentage:
+                log.info("AOF grew %d%% since its last rewrite: rewriting", growth)
+                with contextlib.suppress(ReplyError):
+                    self.start_rewrite()
 
     async def _close_aof(self) -> None:
         aof = self.aof
@@ -350,6 +528,7 @@ class Persistence:
         """Stop background work, sync the AOF and save if so configured."""
         self._stopping = True
         await self.wait_bgsave()
+        await self.wait_rewrite()
         await self._close_aof()
         if self.engine.config.save_points:
             # A failure is already logged; shut down regardless, as Redis does
@@ -367,6 +546,9 @@ class Persistence:
             ("rdb_last_bgsave_time_sec", self.last_bgsave_seconds),
             ("rdb_saves", self.saves),
             ("aof_enabled", int(self.aof is not None)),
+            ("aof_rewrite_in_progress", int(self.rewrite_in_progress)),
+            ("aof_rewrites", self.aof_rewrites),
+            ("aof_last_bgrewrite_status", "ok" if self.last_rewrite_ok else "err"),
             ("aof_last_write_status", "err" if self.aof_error else "ok"),
             ("aof_current_size", self.aof.size if self.aof else 0),
             ("aof_base_size", self.aof_base_size),

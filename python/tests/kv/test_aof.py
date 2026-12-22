@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from shardnet.kv import persistence
 from shardnet.kv.aof import AofError, AofWriter
 from shardnet.kv.config import KVConfig
 from shardnet.kv.engine import Engine
@@ -336,3 +337,158 @@ def test_truncated_tail_can_be_fatal(
     with pytest.raises(AofError, match="set aof-load-truncated to yes"):
         Engine(config, clock=clock).persistence.start()
     assert path.read_bytes() == content
+
+
+def temp_files(engine: Engine) -> list[Path]:
+    return list(Path(engine.config.dir).glob("temp-*"))
+
+
+async def test_bgrewriteaof_compacts_while_writes_continue(
+    h: Harness, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(persistence, "BGSAVE_CHUNK_KEYS", 2)
+    monkeypatch.setattr(persistence, "REWRITE_SYNC_TAIL", 0)
+    for _ in range(200):
+        h.ok("INCR", "counter")
+    h.ok("RPUSH", "big", *range(300))
+    h.ok("ZADD", "z", *[x for i in range(100) for x in (i / 3, f"m{i}")])
+    h.ok("SET", "ttl", "v", "EX", "500")
+    h.ok("SELECT", "5")
+    h.ok("HSET", "h", *range(200))
+    h.engine.before_reply()
+    p = h.engine.persistence
+    assert h("BGREWRITEAOF") == b"Background append only file rewriting started"
+    assert h.err("BGREWRITEAOF") == persistence.REWRITE_IN_PROGRESS
+    rng = random.Random(7)
+    while p.rewrite_in_progress:
+        for _ in range(3):
+            h(*random_command(rng))
+        h.engine.before_reply()
+        await asyncio.sleep(0)
+    assert p.last_rewrite_ok
+    assert p.aof_rewrites == 1
+    h.ok("SET", "after", "swap")
+    h.engine.before_reply()
+    assert as_bytes("INCR", "counter") not in logged(p.aof_path)
+    assert not temp_files(h.engine)
+    fresh = restart(h.engine, clock)
+    assert keyspace_state(fresh.keyspace) == keyspace_state(h.engine.keyspace)
+    info = h("INFO", "persistence").decode()
+    assert "aof_rewrites:1" in info
+    assert f"aof_base_size:{p.aof_base_size}" in info
+
+
+def test_bgrewriteaof_needs_an_event_loop(h: Harness) -> None:
+    assert h.err("BGREWRITEAOF") == "ERR AOF rewrites need a running event loop"
+
+
+async def test_rewrite_is_abandoned_when_writes_pile_up(
+    h: Harness, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(persistence, "BGSAVE_CHUNK_KEYS", 1)
+    monkeypatch.setattr(persistence, "REWRITE_BUFFER_LIMIT", 50)
+    for i in range(20):
+        h.ok("SET", f"k{i}", i)
+    h.ok("BGREWRITEAOF")
+    for i in range(20):
+        h.ok("SET", f"k{i}", "changed")
+    await h.engine.persistence.wait_rewrite()
+    assert not h.engine.persistence.last_rewrite_ok
+    assert "aof_last_bgrewrite_status:err" in h("INFO", "persistence").decode()
+    assert not temp_files(h.engine)
+    # The old file is still the live AOF.
+    fresh = restart(h.engine, clock)
+    assert keyspace_state(fresh.keyspace) == keyspace_state(h.engine.keyspace)
+
+
+async def test_shutdown_abandons_a_rewrite(
+    h: Harness, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(persistence, "BGSAVE_CHUNK_KEYS", 1)
+    for i in range(20):
+        h.ok("SET", f"k{i}", i)
+    h.ok("BGREWRITEAOF")
+    await h.engine.persistence.shutdown()
+    assert not temp_files(h.engine)
+    assert len(logged(h.engine.persistence.aof_path)) == 21
+
+
+async def test_auto_rewrite(h: Harness) -> None:
+    h.ok("CONFIG", "SET", "auto-aof-rewrite-min-size", "1kb")
+    p = h.engine.persistence
+    h.engine.cron()
+    assert not p.rewrite_in_progress
+    for _ in range(100):
+        h.ok("SET", "k", "v" * 20)
+    h.engine.cron()
+    assert p.rewrite_in_progress
+    await p.wait_rewrite()
+    assert len(logged(p.aof_path)) == 2
+    h.ok("CONFIG", "SET", "auto-aof-rewrite-percentage", "0")
+    for _ in range(100):
+        h.ok("SET", "k", "v" * 20)
+    h.engine.cron()
+    assert not p.rewrite_in_progress
+
+
+@pytest.fixture
+def plain(tmp_path: Path, clock: ManualClock) -> Harness:
+    engine = Engine(KVConfig(dir=str(tmp_path)), clock=clock)
+    engine.persistence.start()
+    return Harness(engine)
+
+
+async def test_turning_appendonly_on_and_off(
+    plain: Harness, clock: ManualClock
+) -> None:
+    p = plain.engine.persistence
+    plain.ok("RPUSH", "l", "a", "b")
+    plain.ok("CONFIG", "SET", "appendonly", "yes")
+    assert p.rewrite_in_progress
+    plain.ok("RPUSH", "l", "c")
+    await p.wait_rewrite()
+    assert p.aof is not None
+    plain.ok("SET", "k", "v")
+    fresh = restart(plain.engine, clock)
+    assert keyspace_state(fresh.keyspace) == keyspace_state(plain.engine.keyspace)
+    plain.ok("CONFIG", "SET", "appendonly", "no")
+    assert p.aof is None
+    assert "aof_enabled:0" in plain("INFO", "persistence").decode()
+    size = p.aof_path.stat().st_size
+    plain.ok("SET", "k2", "v")
+    plain.engine.before_reply()
+    assert p.aof_path.stat().st_size == size
+
+
+def test_turning_appendonly_on_without_a_loop(
+    plain: Harness, clock: ManualClock
+) -> None:
+    plain.ok("SADD", "s", "x")
+    plain.ok("CONFIG", "SET", "appendonly", "yes")
+    plain.ok("SADD", "s", "y")
+    fresh = restart(plain.engine, clock)
+    assert Harness(fresh)("SCARD", "s") == 2
+
+
+async def test_appendonly_off_cancels_a_running_rewrite(
+    plain: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(persistence, "BGSAVE_CHUNK_KEYS", 1)
+    for i in range(10):
+        plain.ok("SET", f"k{i}", i)
+    plain.ok("CONFIG", "SET", "appendonly", "yes")
+    plain.ok("CONFIG", "SET", "appendonly", "no")
+    await plain.engine.persistence.wait_rewrite()
+    assert plain.engine.persistence.aof is None
+    assert not plain.engine.persistence.aof_path.exists()
+
+
+async def test_rewrite_with_appendonly_off_only_writes_the_file(plain: Harness) -> None:
+    plain.ok("SET", "k", "v")
+    plain.ok("BGREWRITEAOF")
+    await plain.engine.persistence.wait_rewrite()
+    assert plain.engine.persistence.aof is None
+    assert logged(plain.engine.persistence.aof_path) == [
+        as_bytes("SELECT", 0),
+        as_bytes("SET", "k", "v"),
+    ]

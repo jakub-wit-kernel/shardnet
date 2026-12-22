@@ -247,6 +247,8 @@ class Engine(KeyspaceEvents):
         """React to CONFIG SET: apply settings that need more than a field."""
         if "maxmemory" in attrs or "maxmemory_policy" in attrs:
             self.free_memory()
+        if "appendonly" in attrs:
+            self.persistence.appendonly_changed()
 
     def reset_stats(self) -> None:
         self.stats = EngineStats()
