@@ -9,11 +9,14 @@ written for the C tool (``scripts/bench.sh`` evaluates the ``key=value``
 pairs) parse either tool's output.
 
 The JSON form keeps everything, histograms and time series included, so
-a saved run can be re-rendered or compared later without loss.
+a saved run can be re-rendered or compared later without loss. It also
+carries the per-second summaries (throughput, p50, p99, errors) ready
+for plotting; they are derived data and ignored when loading.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -114,6 +117,7 @@ class RunResult:
             "started_at": self.started_at,
             "workload": to_dict(self.workload),
             "metrics": self.metrics(),
+            "series": [dataclasses.asdict(s) for s in self.stats.series.summaries()],
             "stats": self.stats.to_dict(),
         }
 

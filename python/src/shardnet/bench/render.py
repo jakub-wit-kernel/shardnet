@@ -28,11 +28,13 @@ from .stats import ErrorKind
 __all__ = [
     "CSV_COLUMNS",
     "FORMATS",
+    "SERIES_COLUMNS",
     "progress_line",
     "render",
     "render_csv",
     "render_json",
     "render_markdown",
+    "render_series_csv",
     "render_text",
 ]
 
@@ -180,6 +182,30 @@ def render_csv(results: Sequence[RunResult]) -> str:
                 *(r.stats.errors.get(k.value, 0) for k in ErrorKind),
             ]
         )
+    return out.getvalue()
+
+
+SERIES_COLUMNS = ("run", "second", "rps", "mbps", "p50_us", "p99_us", "errors")
+
+
+def render_series_csv(results: Sequence[RunResult]) -> str:
+    """Per-second rows of every run, for plotting throughput over time."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(SERIES_COLUMNS)
+    for r in results:
+        for s in r.stats.series.summaries():
+            writer.writerow(
+                [
+                    r.label,
+                    s.second,
+                    f"{s.rps:.0f}",
+                    f"{s.mbps:.3f}",
+                    f"{s.p50_us:.1f}",
+                    f"{s.p99_us:.1f}",
+                    s.errors,
+                ]
+            )
     return out.getvalue()
 
 

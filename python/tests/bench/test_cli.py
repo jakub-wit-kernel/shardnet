@@ -67,6 +67,9 @@ def test_run_writes_the_output_file_and_still_prints_text(
     args = ["run", "--port", str(echo_ports[0]), "--format", "json"]
     assert main([*args, "--output", str(target), "--name", "x", *SHORT]) == 0
     assert json.loads(target.read_text())["name"] == "x"
+    series = tmp_path / "series.csv"
+    assert main([*args, "--series-csv", str(series), *SHORT]) == 0
+    assert series.read_text().startswith("run,second,rps,")
     assert "RESULT proto=tcp" in capsys.readouterr().out
 
 

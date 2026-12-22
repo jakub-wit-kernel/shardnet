@@ -26,7 +26,8 @@ shardnet bench run --proto tcp|udp|http|resp|line --host H --port P
                    --duration T --warmup T [--rate R] [--processes N]
                    [--ramp T] [--timeout T] [--connect-timeout T]
                    [--format text|json|csv|markdown] [--output FILE]
-                   [--chart] [--ascii] [--progress] [--name NAME]
+                   [--series-csv FILE] [--chart] [--ascii] [--progress]
+                   [--name NAME]
 ```
 
 Defaults follow `snbench`: 32 connections, 64-byte messages, depth 1,
@@ -132,7 +133,10 @@ histogram and the per-second series (requests, bytes, errors and a
 histogram per second). `csv` gives one row per run with every metric and
 the errors by category. `markdown` produces the `scripts/bench.sh` table,
 plus a per-second table. With `--output FILE` the chosen format goes to
-the file and the text report still goes to the terminal.
+the file and the text report still goes to the terminal. `--series-csv
+FILE` writes the per-second series (requests/s, MB/s, p50, p99, errors)
+as CSV for plotting; the JSON output carries the same summaries under
+`series`.
 
 ## `matrix`: scenarios against a target server
 
@@ -217,6 +221,7 @@ starts.
 
 ```
 shardnet bench matrix scenario.toml [--output report.md] [--json report.json]
+                      [--series-csv series.csv]
                       [--set KEY=VALUE ...] [--dry-run] [--quiet]
                       [--no-series] [--chart] [--ascii]
 ```

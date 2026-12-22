@@ -32,7 +32,7 @@ from .compare import (
 )
 from .matrix import run_matrix
 from .multiproc import WorkerError, run_processes
-from .render import FORMATS, render, render_text
+from .render import FORMATS, render, render_series_csv, render_text
 from .result import RunResult, load_runs
 from .scenario import load_scenario, with_overrides
 from .workload import HTTP_METHODS, PROTOCOLS, Workload
@@ -117,6 +117,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     out = p.add_argument_group("output")
     out.add_argument("--format", choices=FORMATS, default="text")
     out.add_argument("--output", type=Path, help="write the report here")
+    out.add_argument(
+        "--series-csv", type=Path, help="write the per-second series as CSV here"
+    )
     out.add_argument("--name", default="", help="label for this run")
     out.add_argument(
         "--chart", action="store_true", help="add latency and throughput charts"
@@ -175,6 +178,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             None,
             render([result], args.format, chart=args.chart, ascii_only=args.ascii),
         )
+    if args.series_csv is not None:
+        _write(args.series_csv, render_series_csv([result]))
     if not result.ok and stats.last_error and stats.requests == 0:
         print(f"shardnet bench: {stats.last_error}", file=sys.stderr)
     return EXIT_OK if result.ok else EXIT_FAILED
@@ -244,6 +249,8 @@ def cmd_matrix(args: argparse.Namespace) -> int:
         _write(None, markdown)
     if args.json is not None:
         _write(args.json, report.to_json())
+    if args.series_csv is not None:
+        _write(args.series_csv, render_series_csv(report.results))
     for name, reason in report.failures.items():
         print(f"shardnet bench: {name}: {reason}", file=sys.stderr)
     if report.target_error:
@@ -279,6 +286,9 @@ def build_parser() -> argparse.ArgumentParser:
     mx.add_argument("scenario", type=Path, help="scenario TOML file")
     mx.add_argument("--output", type=Path, help="write the Markdown report here")
     mx.add_argument("--json", type=Path, help="write the JSON report here")
+    mx.add_argument(
+        "--series-csv", type=Path, help="write every run's per-second series as CSV"
+    )
     mx.add_argument(
         "--set",
         action="append",

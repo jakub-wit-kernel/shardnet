@@ -9,10 +9,12 @@ import pytest
 
 from shardnet.bench.render import (
     CSV_COLUMNS,
+    SERIES_COLUMNS,
     progress_line,
     render,
     render_json,
     render_markdown,
+    render_series_csv,
     render_text,
 )
 from shardnet.bench.result import RunResult, load_runs
@@ -179,3 +181,31 @@ def test_progress_line() -> None:
     assert line.startswith("[w1] 3s  300 req/s  p50 ")
     assert line.endswith("errors 0")
     assert progress_line(summary).startswith("3s  ")
+
+
+def test_series_csv_has_a_row_per_second_and_run() -> None:
+    a, b = make_result(seconds=3), make_result(seconds=2)
+    b.name = "second"
+    rows = list(csv.DictReader(io.StringIO(render_series_csv([a, b]))))
+    assert list(rows[0]) == list(SERIES_COLUMNS)
+    assert [(r["run"], r["second"], r["rps"]) for r in rows] == [
+        ("r1", "0", "100"),
+        ("r1", "1", "200"),
+        ("r1", "2", "300"),
+        ("second", "0", "100"),
+        ("second", "1", "200"),
+    ]
+    assert float(rows[0]["p99_us"]) >= float(rows[0]["p50_us"])
+
+
+def test_json_carries_per_second_summaries() -> None:
+    doc = json.loads(render([make_result()], "json"))
+    assert [s["rps"] for s in doc["series"]] == [100, 200, 300]
+    assert set(doc["series"][0]) == {
+        "second",
+        "rps",
+        "p50_us",
+        "p99_us",
+        "errors",
+        "mbps",
+    }
