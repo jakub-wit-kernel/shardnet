@@ -70,8 +70,12 @@ class Segment:
         try:
             if recover:
                 seg.recover()
+            elif seg._scan(verify=False) != seg.size:
+                # A closed segment that does not parse to its end was not
+                # flushed before a crash; treat it like an active one.
+                log.warning("%s: damaged closed segment", seg.log_path.name)
+                seg.recover()
             else:
-                seg._scan(verify=False)
                 try:
                     seg.index.load(seg.size)
                 except IndexCorruptError as e:
