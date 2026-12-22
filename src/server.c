@@ -31,6 +31,13 @@
 #define UDP_BATCH	32	/* datagrams per recvmmsg() */
 #define UDP_ROUNDS	4	/* recvmmsg() calls per readiness event */
 #define TICK_MS		1000	/* longest epoll_wait when timers exist */
+/*
+ * Upper bounds for sizes that become allocations. A datagram cannot carry
+ * more than 64 KiB, and the bound keeps UDP_BATCH * udp_max_datagram from
+ * overflowing into a short buffer that recvmmsg() would then overrun.
+ */
+#define MAX_DATAGRAM	65536
+#define MAX_READ_CHUNK	((size_t)64 << 20)
 
 enum handle_kind { H_LISTEN = 1, H_UDP, H_WAKE, H_CONN };
 
@@ -829,8 +836,10 @@ int sn_server_create(const sn_config *cfg, const sn_handlers *h, void *ud,
 	    cfg->tcp_port > 65535 || cfg->udp_port > 65535 ||
 	    (cfg->tcp_port < 0 && cfg->udp_port < 0) ||
 	    (cfg->tcp_port >= 0 && !h->on_data) ||
+	    cfg->max_pending_in == 0 || cfg->read_chunk > MAX_READ_CHUNK ||
 	    (cfg->udp_port >= 0 && (!h->on_datagram ||
-				    cfg->udp_max_datagram == 0)))
+				    cfg->udp_max_datagram == 0 ||
+				    cfg->udp_max_datagram > MAX_DATAGRAM)))
 		return -EINVAL;
 
 	s = calloc(1, sizeof(*s));

@@ -59,10 +59,11 @@ typedef struct sn_config {
 	int udp_port;			/* -1 disables UDP, 0 picks a free port */
 	int workers;			/* default: number of online CPUs */
 	int max_conns_per_worker;	/* default 10000 */
-	size_t read_chunk;		/* bytes per read() call, default 64 KiB */
+	size_t read_chunk;		/* bytes per read(), default 64 KiB, max 64 MiB */
 	size_t max_pending_out;		/* backpressure threshold, default 1 MiB */
-	size_t max_pending_in;		/* unconsumed input limit, default 1 MiB */
-	size_t udp_max_datagram;	/* larger datagrams are dropped, default 2048 */
+	size_t max_pending_in;		/* unconsumed input limit (> 0), default 1 MiB */
+	size_t udp_max_datagram;	/* larger datagrams are dropped, default 2048,
+					   max 65536 */
 	int idle_timeout_ms;		/* 0 disables, default 0 */
 	int backlog;			/* listen backlog, default 1024 */
 } sn_config;

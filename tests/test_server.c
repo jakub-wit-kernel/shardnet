@@ -717,6 +717,20 @@ KT_TEST(create_rejects_invalid_config)
 	cfg.host = "not-an-ip";
 	KT_EQ(sn_server_create(&cfg, &handlers, NULL, &s), -EINVAL);
 	KT_ASSERT(s == NULL);
+	/* Sizes that become allocations are bounded. */
+	base_config(&cfg, 1);
+	cfg.udp_port = 0;
+	cfg.udp_max_datagram = SIZE_MAX / 4;	/* 32 * this would wrap */
+	KT_EQ(sn_server_create(&cfg, &handlers, NULL, &s), -EINVAL);
+	cfg.udp_max_datagram = 65537;
+	KT_EQ(sn_server_create(&cfg, &handlers, NULL, &s), -EINVAL);
+	base_config(&cfg, 1);
+	cfg.read_chunk = ((size_t)64 << 20) + 1;
+	KT_EQ(sn_server_create(&cfg, &handlers, NULL, &s), -EINVAL);
+	base_config(&cfg, 1);
+	cfg.max_pending_in = 0;
+	KT_EQ(sn_server_create(&cfg, &handlers, NULL, &s), -EINVAL);
+	KT_ASSERT(s == NULL);
 }
 
 KT_TEST(port_conflict_reports_error)
