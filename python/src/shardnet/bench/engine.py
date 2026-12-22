@@ -13,8 +13,13 @@ Timeline, on the monotonic clock: the run starts at ``start_ns``
 ``warmup`` seconds later and lasts ``duration`` seconds. Replies outside
 that window are not recorded, as in ``snbench``.
 
-The closed loop lives here: every freed pipeline slot is refilled at
-once, so each connection always has ``depth`` requests in flight.
+In the closed loop every freed pipeline slot is refilled at once, so
+each connection always has ``depth`` requests in flight. In the open
+loop a pacer task sends requests as the :class:`Schedule` makes them
+due, and freed slots pick up any backlog immediately (see
+:mod:`shardnet.bench.schedule` for the coordinated-omission
+correction). The schedule starts with the warm-up, so a backlog built
+up during the warm-up still counts against the measured latency.
 
 With ``ramp`` set, slot ``i`` of ``n`` opens its first connection
 ``ramp * i / n`` seconds after the start, so a server sees connections
@@ -37,6 +42,7 @@ from shardnet.common.log import get_logger
 from shardnet.common.netutil import format_address
 
 from .conn import Clock, Conn, open_stream
+from .schedule import OpenLoop, Schedule
 from .stats import ErrorKind, Recorder, RecorderSnapshot
 from .wire import make_codec
 from .wire.base import Codec
@@ -109,6 +115,8 @@ class Engine:
         self._open: set[Conn] = set()  # every live connection, even orphans
         self._start_ns = 0
         self._slots = [_Slot(self, i) for i in range(workload.conns)]
+        self._open_loop: OpenLoop | None = None
+        self._capacity = asyncio.Event()
 
     @property
     def connections(self) -> list[Conn]:
@@ -141,11 +149,31 @@ class Engine:
         self.recorder.record_error(ErrorKind.CONNECT)
 
     def on_connected(self, conn: Conn) -> None:
-        conn.send(self.clock(), self.workload.effective_depth)
+        self.on_capacity(conn, self.workload.effective_depth)
 
     def on_capacity(self, conn: Conn, freed: int) -> None:
-        if not self.done and conn.alive:
+        if self.done or not conn.alive:
+            return
+        ol = self._open_loop
+        if ol is None:
             conn.send(self.clock(), freed)
+            return
+        ol.add_capacity(conn, freed)
+        ol.dispatch(self.clock())
+        self._capacity.set()
+
+    async def _pace(self, ol: OpenLoop) -> None:
+        """Send open-loop requests as they fall due."""
+        while not self.done:
+            now = self.clock()
+            ol.dispatch(now)
+            if ol.backlog(now):
+                # Behind schedule with every slot busy: replies dispatch the
+                # backlog themselves, so sleep until one frees a slot.
+                self._capacity.clear()
+                await self._capacity.wait()
+            else:
+                await self.sleep_until(ol.next_due_ns())
 
     def sweep_interval(self) -> float:
         """How often to look for expired requests: a quarter of the timeout."""
@@ -178,8 +206,13 @@ class Engine:
         self._start_ns = start
         measure_at = start + int(w.warmup * 1e9)
         end_at = measure_at + int(w.duration * 1e9)
+        if not w.closed_loop:
+            slots = w.conns * w.effective_depth
+            self._open_loop = OpenLoop(Schedule(w.rate, start), slots)
         tasks = [asyncio.create_task(s.run()) for s in self._slots]
         tasks.append(asyncio.create_task(self._sweep()))
+        if self._open_loop is not None:
+            tasks.append(asyncio.create_task(self._pace(self._open_loop)))
         try:
             await self.sleep_until(measure_at)
             self.recorder.start_measuring()

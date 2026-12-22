@@ -134,3 +134,36 @@ def test_ramp_start_offsets() -> None:
         1_000_000_000,
         1_500_000_000,
     ]
+
+
+async def test_open_loop_sends_at_the_requested_rate() -> None:
+    async with servers.Server(servers.echo) as srv:
+        w = workload(srv.port, conns=2, depth=4, warmup=0.1, duration=0.4, rate=500)
+        snap = await Engine(w).run()
+    assert snap.error_total == 0
+    assert 170 <= snap.requests <= 230  # 500/s for 0.4 s
+    assert snap.hist.percentile(50) < 20_000_000
+
+
+async def test_open_loop_latency_includes_time_spent_waiting() -> None:
+    """One connection, depth 1, a 20 ms server and 200 req/s offered.
+
+    The server completes at most 50 req/s, so requests queue behind each
+    other and the measured latency must grow far beyond the 20 ms
+    service time; a closed loop would report about 20 ms throughout.
+    """
+    async with servers.Server(servers.delayed_echo(0.02)) as srv:
+        w = workload(srv.port, conns=1, depth=1, warmup=0, duration=0.4, rate=200)
+        snap = await Engine(w).run()
+    assert snap.requests >= 5
+    assert snap.hist.max is not None
+    assert snap.hist.max > 100_000_000
+    assert snap.hist.percentile(50) > 50_000_000
+
+
+async def test_open_loop_survives_refused_connections() -> None:
+    async with servers.Server(servers.echo) as srv:
+        port = srv.port
+    snap = await Engine(workload(port, warmup=0, duration=0.1, rate=1000)).run()
+    assert snap.requests == 0
+    assert snap.errors["connect"] >= 1
