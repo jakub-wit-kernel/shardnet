@@ -144,6 +144,55 @@ class Name:
     def is_root(self) -> bool:
         return not self._labels
 
+    def is_wildcard(self) -> bool:
+        """True for ``*.<anything>``, the owner form of RFC 4592 wildcards."""
+        return bool(self._labels) and self._labels[0] == b"*"
+
+    def parent(self) -> Name:
+        """The name with its leftmost label removed."""
+        if not self._labels:
+            raise ValueError("the root has no parent")
+        return Name(self._labels[1:])
+
+    def prepend(self, label: bytes) -> Name:
+        """``label.<self>``, e.g. the wildcard ``*.<self>``."""
+        return Name((label, *self._labels))
+
+    def concatenate(self, suffix: Name) -> Name:
+        return Name(self._labels + suffix._labels)
+
+    def is_subdomain(self, other: Name) -> bool:
+        """True when ``self`` equals ``other`` or lies below it."""
+        depth = len(other._key)
+        if depth > len(self._key):
+            return False
+        return depth == 0 or self._key[-depth:] == other._key
+
+    def relativize(self, origin: Name) -> Name:
+        """The labels of ``self`` left of ``origin``, as a (relative) Name."""
+        if not self.is_subdomain(origin):
+            raise ValueError(f"{self} is not under {origin}")
+        return Name(self._labels[: len(self._labels) - len(origin._labels)])
+
+    def to_relative_text(self, origin: Name) -> str:
+        """Zone-file text: ``@`` for the origin, relative names below it."""
+        if self == origin:
+            return "@"
+        if self.is_subdomain(origin) and not origin.is_root():
+            return self.relativize(origin).to_text(omit_final_dot=True)
+        return self.to_text()
+
+    def ancestors(self, stop: Name) -> Iterator[Name]:
+        """``self`` and each parent down to and including ``stop``.
+
+        ``self`` must be a subdomain of ``stop``. Used to walk from a query
+        name up to the zone apex, closest name first.
+        """
+        if not self.is_subdomain(stop):
+            raise ValueError(f"{self} is not under {stop}")
+        for start in range(len(self._labels) - len(stop._labels) + 1):
+            yield Name(self._labels[start:])
+
     def to_text(self, *, omit_final_dot: bool = False) -> str:
         if not self._labels:
             return "."

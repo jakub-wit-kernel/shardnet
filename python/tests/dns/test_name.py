@@ -101,3 +101,48 @@ def test_empty_label_rejected() -> None:
 
 def test_non_ascii_text_becomes_utf8() -> None:
     assert Name.from_text("bücher.de.").labels[0] == "bücher".encode()
+
+
+def test_parent_and_prepend() -> None:
+    name = Name.from_text("a.b.c.")
+    assert name.parent() == Name.from_text("b.c.")
+    assert name.parent().parent().parent() == ROOT
+    assert name.prepend(b"*").is_wildcard()
+    assert not name.is_wildcard()
+    with pytest.raises(ValueError, match="no parent"):
+        ROOT.parent()
+
+
+def test_subdomain_is_label_wise_and_case_insensitive() -> None:
+    zone = Name.from_text("Example.com.")
+    assert Name.from_text("www.EXAMPLE.com.").is_subdomain(zone)
+    assert zone.is_subdomain(zone)
+    assert zone.is_subdomain(ROOT)
+    assert not Name.from_text("badexample.com.").is_subdomain(zone)
+    assert not Name.from_text("com.").is_subdomain(zone)
+
+
+def test_relativize_and_relative_text() -> None:
+    origin = Name.from_text("example.com.")
+    www = Name.from_text("a.www.example.com.")
+    assert www.relativize(origin).labels == (b"a", b"www")
+    assert www.to_relative_text(origin) == "a.www"
+    assert origin.to_relative_text(origin) == "@"
+    assert Name.from_text("other.org.").to_relative_text(origin) == "other.org."
+    assert www.to_relative_text(ROOT) == "a.www.example.com."
+    with pytest.raises(ValueError, match="not under"):
+        Name.from_text("other.org.").relativize(origin)
+
+
+def test_concatenate_checks_the_limit() -> None:
+    long = Name([b"x" * 63] * 3)
+    assert Name.from_text("a.").concatenate(ROOT) == Name.from_text("a.")
+    with pytest.raises(TextError):
+        long.concatenate(long)
+
+
+def test_ancestors_walk_up_to_stop() -> None:
+    walk = list(Name.from_text("a.b.example.").ancestors(Name.from_text("example.")))
+    assert [n.to_text() for n in walk] == ["a.b.example.", "b.example.", "example."]
+    with pytest.raises(ValueError, match="not under"):
+        list(Name.from_text("x.org.").ancestors(Name.from_text("example.")))
