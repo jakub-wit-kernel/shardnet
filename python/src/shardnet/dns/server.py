@@ -40,6 +40,7 @@ __all__ = [
     "DnsServer",
     "QueryHandler",
     "ServerStats",
+    "bind_pair",
     "handle_wire",
 ]
 
@@ -62,6 +63,24 @@ def _truncated_reply(data: bytes) -> bytes | None:
     response = query.make_response()
     response.flags |= Flag.TC
     return response.to_wire()
+
+
+def bind_pair(host: str, port: int) -> tuple[socket.socket, socket.socket]:
+    """A TCP listener and a UDP socket on the same port.
+
+    With port 0 the kernel picks a free TCP port, but the same UDP port
+    may belong to someone else; try a few times before giving up.
+    """
+    attempts = 1 if port else 16
+    while True:
+        attempts -= 1
+        tcp_sock = bind_tcp(host, port)
+        try:
+            return tcp_sock, bind_udp(host, tcp_sock.getsockname()[1])
+        except OSError:
+            tcp_sock.close()
+            if attempts <= 0:
+                raise
 
 
 class QueryHandler(Protocol):
@@ -229,7 +248,7 @@ class DnsServer:
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
-        tcp_sock, udp_sock = self._bind_pair()
+        tcp_sock, udp_sock = bind_pair(self.host, self.port)
         self.port = tcp_sock.getsockname()[1]
         try:
             _, protocol = await loop.create_datagram_endpoint(
@@ -248,20 +267,6 @@ class DnsServer:
             raise
         self._accepting = True
         log.info("dns listening on %s:%d (udp+tcp)", self.host, self.port)
-
-    def _bind_pair(self) -> tuple[socket.socket, socket.socket]:
-        # With port 0 the kernel picks a free TCP port, but the same UDP
-        # port may be taken; try a few times before giving up.
-        attempts = 1 if self.port else 16
-        while True:
-            attempts -= 1
-            tcp_sock = bind_tcp(self.host, self.port)
-            try:
-                return tcp_sock, bind_udp(self.host, tcp_sock.getsockname()[1])
-            except OSError:
-                tcp_sock.close()
-                if attempts <= 0:
-                    raise
 
     def udp_datagram(self, data: bytes, addr: tuple[str | int, ...]) -> None:
         # Each query runs as its own task so a slow upstream lookup does

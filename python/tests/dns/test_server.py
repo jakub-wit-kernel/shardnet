@@ -11,7 +11,7 @@ from shardnet.dns.authority import Authority
 from shardnet.dns.constants import Flag, Opcode, Rcode, RRType
 from shardnet.dns.message import Edns, Message, Question
 from shardnet.dns.name import Name
-from shardnet.dns.server import DnsServer, handle_wire
+from shardnet.dns.server import DnsServer, bind_pair, handle_wire
 from shardnet.dns.transport import Server, new_query_id, tcp_exchange, udp_exchange
 from shardnet.dns.zone import Zone
 from shardnet.dns.zonefile import parse_zone_text
@@ -391,3 +391,37 @@ async def test_failed_start_releases_both_sockets(
         await srv.start()
     assert len(opened) == 2
     assert all(sock.fileno() == -1 for sock in opened)
+
+
+def test_bind_pair_shares_the_port() -> None:
+    tcp_sock, udp_sock = bind_pair("127.0.0.1", 0)
+    with tcp_sock, udp_sock:
+        assert tcp_sock.getsockname() == udp_sock.getsockname()
+        assert tcp_sock.type == socket.SOCK_STREAM
+        assert udp_sock.type == socket.SOCK_DGRAM
+
+
+def test_bind_pair_retries_when_the_udp_port_is_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shardnet.dns.server as server_module
+
+    real_bind_udp = server_module.bind_udp
+    calls = []
+
+    def flaky(host: str, port: int) -> socket.socket:
+        calls.append(port)
+        if len(calls) < 3:
+            raise OSError("address in use")
+        return real_bind_udp(host, port)
+
+    monkeypatch.setattr(server_module, "bind_udp", flaky)
+    tcp_sock, udp_sock = bind_pair("127.0.0.1", 0)
+    tcp_sock.close()
+    udp_sock.close()
+    assert len(calls) == 3
+    monkeypatch.setattr(
+        server_module, "bind_udp", lambda h, p: (_ for _ in ()).throw(OSError("busy"))
+    )
+    with pytest.raises(OSError, match="busy"):
+        bind_pair("127.0.0.1", 0)

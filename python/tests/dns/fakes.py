@@ -17,10 +17,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import cast
 
-from shardnet.common.netutil import bind_tcp, bind_udp
 from shardnet.dns.constants import Flag, Rcode, RRType
 from shardnet.dns.errors import WireError
 from shardnet.dns.message import Message, ResourceRecord
+from shardnet.dns.server import bind_pair
 from shardnet.dns.transport import Server
 
 Reply = Message | bytes | list[Message | bytes] | None
@@ -70,9 +70,8 @@ class FakeUpstream:
 
     async def start(self) -> FakeUpstream:
         loop = asyncio.get_running_loop()
-        tcp_sock = bind_tcp("127.0.0.1", 0, reuse_port=False)
+        tcp_sock, udp_sock = bind_pair("127.0.0.1", 0)
         self.port = tcp_sock.getsockname()[1]
-        udp_sock = bind_udp("127.0.0.1", self.port, reuse_port=False)
         self._udp, _ = await loop.create_datagram_endpoint(
             lambda: _UdpSide(self), sock=udp_sock
         )
