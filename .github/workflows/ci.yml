@@ -138,6 +138,14 @@ jobs:
           enable-cache: true
           cache-dependency-glob: python/uv.lock
       - run: uv sync --locked --python ${{ matrix.python }}
+      # The bench guide's scenario runs against the real C server when
+      # SHARDNET_SNSERVER points at it; without it that test is skipped.
+      - name: Build the C snserver for cross-language tests
+        working-directory: .
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j --target snserver
+          echo "SHARDNET_SNSERVER=$GITHUB_WORKSPACE/build/snserver" >> "$GITHUB_ENV"
       - name: pytest
         run: >
           uv run pytest -q --durations=15
