@@ -9,34 +9,55 @@ and a housekeeping task that closes expired idle upstream connections.
 ``stop(drain)`` stops accepting, lets requests in flight finish for up
 to ``drain`` seconds, then closes every upstream connection.
 
-The current :class:`~.state.GatewayState` is held in one attribute that
-the proxy reads once per request, which is what later lets a reload
-swap it atomically.
+Reloading (:meth:`GatewayService.reload`) builds a complete new
+:class:`~.state.GatewayState` from the config file first; only if that
+succeeds is it swapped in, by assigning one attribute that the proxy
+reads once per request. Requests already running finish on the state
+they started with, health and limiter state carries over for what did
+not change, and a config that fails to load or validate leaves the
+running one untouched. Listener addresses cannot change without a
+restart; their timeouts and limits apply to new client connections.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
+from shardnet.common.errors import ConfigError
 from shardnet.common.log import get_logger
 from shardnet.common.netutil import parse_address
 from shardnet.http.httpd import HttpServer
 
-from .config import GatewayConfig
+from .config import GatewayConfig, load_config
 from .health import HealthChecker
 from .metrics import GatewayMetrics
 from .proxy import Proxy, server_config
 from .state import GatewayState
 
-__all__ = ["HOUSEKEEPING_INTERVAL", "GatewayService"]
+__all__ = ["HOUSEKEEPING_INTERVAL", "GatewayService", "ReloadResult"]
 
 log = get_logger("gateway")
 
 HOUSEKEEPING_INTERVAL = 1.0
 """Seconds between sweeps of expired idle upstream connections."""
+
+
+@dataclass(frozen=True)
+class ReloadResult:
+    """What a reload did: the generation now active, or why it failed."""
+
+    ok: bool
+    generation: int
+    error: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "generation": self.generation, "error": self.error}
 
 
 class GatewayService:
@@ -46,9 +67,12 @@ class GatewayService:
         self,
         config: GatewayConfig,
         *,
+        config_path: str | os.PathLike[str] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
+        self.config_path = config_path
+        self._reload_lock = asyncio.Lock()
         self.metrics = GatewayMetrics()
         self._state = self._build(config, generation=1)
         self.proxy = Proxy(self.current, metrics=self.metrics, clock=clock)
@@ -60,12 +84,18 @@ class GatewayService:
         self._checker: HealthChecker | None = None
         self._housekeeping: asyncio.Task[None] | None = None
 
-    def _build(self, config: GatewayConfig, generation: int) -> GatewayState:
+    def _build(
+        self,
+        config: GatewayConfig,
+        generation: int,
+        previous: GatewayState | None = None,
+    ) -> GatewayState:
         return GatewayState(
             config,
             generation=generation,
             clock=self._clock,
             on_eject=self.metrics.ejected,
+            previous=previous,
         )
 
     def current(self) -> GatewayState:
@@ -111,6 +141,53 @@ class GatewayService:
             self._housekeeping = None
         for pool in self._state.pools.values():
             pool.retire()
+
+    async def reload(self, config: GatewayConfig | None = None) -> ReloadResult:
+        """Load the config file (or use ``config``) and switch to it."""
+        async with self._reload_lock:
+            old = self._state
+            try:
+                # Reading the file off the loop keeps slow disks from
+                # stalling requests that are being served meanwhile.
+                config = config or await asyncio.to_thread(self._load)
+                new = self._build(config, old.generation + 1, previous=old)
+            except (OSError, ValueError) as e:
+                # ConfigError is a ValueError; OSError covers unreadable files.
+                log.warning(
+                    "reload failed, keeping generation %d: %s", old.generation, e
+                )
+                self.metrics.reloads.labels("error").inc()
+                return ReloadResult(False, old.generation, str(e))
+            self._apply_listeners(config)
+            self._state = new
+            if self._checker is not None:
+                await self._checker.stop()
+                self._checker = HealthChecker(new, clock=self._clock)
+                self._checker.start()
+            retired = old.retire(new)
+            self.metrics.reloads.labels("ok").inc()
+            log.info(
+                "reloaded config: generation %d, %d route(s), %d pool(s) retired",
+                new.generation,
+                len(new.routes),
+                retired,
+            )
+            return ReloadResult(True, new.generation)
+
+    def _load(self) -> GatewayConfig:
+        if self.config_path is None:
+            raise ConfigError("config", "no config file to reload from")
+        return load_config(self.config_path)
+
+    def _apply_listeners(self, config: GatewayConfig) -> None:
+        """New listener settings for new connections; addresses stay put."""
+        current = [lc.address for lc in self._state.config.listeners]
+        wanted = [lc.address for lc in config.listeners]
+        if current != wanted:
+            log.warning("listener addresses changed; restart the gateway to apply")
+            return
+        for server, lc in zip(self.listeners, config.listeners, strict=True):
+            server.config = server_config(lc)
 
     async def _sweep(self) -> None:
         while True:
