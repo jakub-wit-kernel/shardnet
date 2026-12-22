@@ -259,3 +259,32 @@ async def test_consume_stops_on_sigterm(server: Server) -> None:
     proc.send_signal(signal.SIGTERM)
     async with asyncio.timeout(10):
         assert await proc.wait() == 0
+
+
+async def test_groups_list_and_describe_with_lag(server: Server) -> None:
+    b = ["--bootstrap", server.bootstrap]
+    await run("topics", "create", "jobs", "--partitions", "2", *b)
+    await run("produce", "jobs", "--partition", "0", *b, stdin=b"a\nb\nc\nd\n")
+    await run("produce", "jobs", "--partition", "1", *b, stdin=b"e\n")
+    code, out, _ = await run(
+        "consume", "jobs", "--group", "workers", "--from-beginning", "--max", "5", *b
+    )
+    assert code == 0
+    await run("produce", "jobs", "--partition", "0", *b, stdin=b"f\ng\n")
+
+    code, out, _ = await run("groups", "list", *b)
+    assert code == 0
+    assert out.splitlines()[1].split() == ["workers", "Empty"]
+
+    code, out, _ = await run("groups", "describe", "workers", *b)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].startswith("group workers: Empty")
+    rows = [line.split() for line in lines[2:]]
+    assert rows == [
+        ["jobs", "0", "4", "6", "2", "-"],
+        ["jobs", "1", "1", "1", "0", "-"],
+    ]
+    code, _, err = await run("groups", "describe", "nobody", *b)
+    assert code == 1
+    assert "GROUP_ID_NOT_FOUND" in err

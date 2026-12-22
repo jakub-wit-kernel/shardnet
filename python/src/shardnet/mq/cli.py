@@ -9,6 +9,8 @@ Commands::
     shardnet mq topics delete NAME
     shardnet mq produce TOPIC [--parse-key] [--separator SEP] [--acks A]
     shardnet mq consume TOPIC [--group G] [--from-beginning] [--max N]
+    shardnet mq groups list
+    shardnet mq groups describe GROUP
 
 Client commands find the broker through ``--bootstrap`` (default
 ``$SHARDNET_MQ_BOOTSTRAP`` or ``127.0.0.1:7092``). ``serve`` settings come
@@ -21,13 +23,16 @@ drains in-flight requests before exiting.
 text before the first separator is the key). ``consume`` prints one
 record per line until ``--max`` records, ``--timeout`` seconds without
 a record, or a signal; with ``--group`` it consumes as a group member
-and commits its position on exit.
+and commits its position on exit. ``groups describe`` shows, per
+partition, the committed offset, the end of the log, the lag between
+them and the member that owns the partition.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import os
 import sys
 from collections.abc import Callable, Coroutine, Sequence
@@ -41,6 +46,7 @@ from shardnet.common.log import configure_logging, get_logger
 
 from . import messages as m
 from .admin import Admin
+from .assignors import decode_assignment
 from .broker import Broker
 from .config import DEFAULT_PORT, BrokerConfig
 from .consumer import Consumer, OffsetReset
@@ -137,7 +143,17 @@ def build_parser() -> argparse.ArgumentParser:
     consume.add_argument("--separator", default="=", help="key separator (default =)")
     consume.set_defaults(func=_cmd_consume)
 
-    for p in (create, listing, delete, produce, consume):
+    groups = sub.add_parser("groups", help="inspect consumer groups")
+    group_cmds = groups.add_subparsers(dest="groups_command", required=True)
+    group_list = group_cmds.add_parser("list", help="list groups and their state")
+    group_list.set_defaults(func=_cmd_groups_list)
+    describe = group_cmds.add_parser(
+        "describe", help="members, assignments, committed offsets and lag"
+    )
+    describe.add_argument("group")
+    describe.set_defaults(func=_cmd_groups_describe)
+
+    for p in (create, listing, delete, produce, consume, group_list, describe):
         _add_bootstrap(p)
     return parser
 
@@ -314,6 +330,50 @@ async def _consume(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- groups ------------------------------------------------------------------
+
+
+async def _groups_list(args: argparse.Namespace) -> int:
+    async with Admin(_bootstrap(args)) as admin:
+        groups = await admin.list_groups()
+    print(f"{'GROUP':<32} STATE")
+    for group_id, state in groups:
+        print(f"{group_id:<32} {state}")
+    return 0
+
+
+async def _groups_describe(args: argparse.Namespace) -> int:
+    async with Admin(_bootstrap(args)) as admin:
+        info = await admin.describe_group(args.group)
+        committed = await admin.committed_offsets(args.group)
+        owners: dict[tuple[str, int], str] = {}
+        for member in info.members:
+            for topic, partitions in decode_assignment(member.assignment).items():
+                for partition in partitions:
+                    owners[topic, partition] = member.member_id
+        topics = sorted({t for t, _ in committed} | {t for t, _ in owners})
+        ends: dict[tuple[str, int], int] = {}
+        for topic in topics:
+            with contextlib.suppress(MQError):  # deleted since the commit
+                for partition, end in (await admin.list_offsets(topic)).items():
+                    ends[topic, partition] = end
+    print(
+        f"group {info.group_id}: {info.state}, generation {info.generation}, "
+        f"protocol {info.protocol or '-'}, {len(info.members)} member(s)"
+    )
+    print(f"{'TOPIC':<24} {'PART':>4} {'COMMITTED':>10} {'END':>10} {'LAG':>8} MEMBER")
+    for tp in sorted(set(ends) | set(committed)):
+        offset = committed.get(tp, -1)
+        end = ends.get(tp, -1)
+        lag = end - offset if offset >= 0 and end >= 0 else "-"
+        shown = offset if offset >= 0 else "-"
+        print(
+            f"{tp[0]:<24} {tp[1]:>4} {shown:>10} {end:>10} {lag:>8} "
+            f"{owners.get(tp, '-')}"
+        )
+    return 0
+
+
 def _client_command(
     run: Callable[[argparse.Namespace], Coroutine[Any, Any, int]],
 ) -> Callable[[argparse.Namespace], int]:
@@ -334,6 +394,8 @@ _cmd_topics_list = _client_command(_topics_list)
 _cmd_topics_delete = _client_command(_topics_delete)
 _cmd_produce = _client_command(_produce)
 _cmd_consume = _client_command(_consume)
+_cmd_groups_list = _client_command(_groups_list)
+_cmd_groups_describe = _client_command(_groups_describe)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
