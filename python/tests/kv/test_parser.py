@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from typing import Any
 
 import pytest
 
 from shardnet.common.errors import ProtocolError
-from shardnet.kv.parser import NEED_MORE, RespParser
+from shardnet.kv.parser import NEED_MORE, RespParser, split_args
 from shardnet.kv.resp import (
     Attributed,
     BigNumber,
@@ -174,3 +175,72 @@ def test_buffered_counts_unconsumed_bytes() -> None:
     p.feed(b"cde\r\n")
     assert p.gets() == b"abcde"
     assert p.buffered == 0
+
+
+def requests(data: bytes) -> list[Any]:
+    return parse_all(data, requests=True)
+
+
+def test_request_arrays_of_bulk_strings() -> None:
+    data = b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*1\r\n$4\r\nPING\r\n"
+    assert requests(data) == [[b"GET", b"k"], [b"PING"]]
+
+
+def test_request_mode_skips_empty_multibulk() -> None:
+    assert requests(b"*0\r\n*-1\r\n*1\r\n$4\r\nPING\r\n") == [[b"PING"]]
+
+
+def test_inline_commands() -> None:
+    data = b'SET k "hello world"\r\nGET k\n\r\n  \nPING\r\n'
+    assert requests(data) == [[b"SET", b"k", b"hello world"], [b"GET", b"k"], [b"PING"]]
+
+
+def test_inline_and_multibulk_interleave_with_splits() -> None:
+    data = b"PING\r\n*1\r\n$4\r\nPING\r\nECHO x\r\n"
+    for cut in range(len(data) + 1):
+        p = RespParser(requests=True)
+        p.feed(data[:cut])
+        got = list(p)
+        p.feed(data[cut:])
+        got.extend(p)
+        assert got == [[b"PING"], [b"PING"], [b"ECHO", b"x"]]
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (b"*1\r\n:1\r\n", "expected '$', got ':'"),
+        (b"*1\r\n$-1\r\n", "invalid bulk length"),
+        (b"*x\r\n", "invalid multibulk length"),
+        (b'SET "unterminated\r\n', "unbalanced quotes"),
+    ],
+)
+def test_malformed_requests(data: bytes, message: str) -> None:
+    p = RespParser(requests=True)
+    p.feed(data)
+    with pytest.raises(ProtocolError, match=re.escape(message)):
+        p.gets()
+
+
+@pytest.mark.parametrize(
+    ("line", "args"),
+    [
+        (b"", []),
+        (b"  a  b ", [b"a", b"b"]),
+        (b'"a b" c', [b"a b", b"c"]),
+        (b'"\\x41\\n\\t\\"q\\\\"', [b'A\n\t"q\\']),
+        (b"'it\\'s' x", [b"it's", b"x"]),
+        (b"'\\n'", [b"\\n"]),
+        (b'foo"bar baz"', [b"foobar baz"]),
+        (b'"\\xZZ"', [b"xZZ"]),
+        (b'""', [b""]),
+    ],
+)
+def test_split_args(line: bytes, args: list[bytes]) -> None:
+    assert split_args(line) == args
+
+
+@pytest.mark.parametrize("line", [b'"abc', b"'abc", b'"a"b', b"'a'b"])
+def test_split_args_rejects_bad_quotes(line: bytes) -> None:
+    with pytest.raises(ValueError, match="quote"):
+        split_args(line)

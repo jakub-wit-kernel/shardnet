@@ -31,7 +31,7 @@ from .resp import (
     VerbatimString,
 )
 
-__all__ = ["NEED_MORE", "RespParser"]
+__all__ = ["NEED_MORE", "RespParser", "split_args"]
 
 
 class _Sentinel:
@@ -51,7 +51,9 @@ _BULK, _BLOB_ERROR, _VERBATIM = b"$"[0], b"!"[0], b"="[0]
 _ATTRIBUTED = -1
 
 _INT_RE: Final = re.compile(rb"-?[0-9]+")
-_DOUBLE_RE: Final = re.compile(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_DOUBLE_RE: Final = re.compile(
+    rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
 _SPECIAL_DOUBLES: Final = {
     b"inf": float("inf"),
     b"+inf": float("inf"),
@@ -93,9 +95,17 @@ class RespParser:
     ``keep_attributes`` wraps values that carry a RESP3 attribute map in
     :class:`~shardnet.kv.resp.Attributed`; by default attributes are
     parsed and dropped, which is what most clients want.
+
+    ``requests=True`` switches to the server side of the protocol: every
+    value is a command, either an array of bulk strings or an inline
+    command line (``SET k v``, as typed into telnet), and each command is
+    returned as ``list[bytes]``. Empty commands are skipped.
     """
 
-    def __init__(self, *, keep_attributes: bool = False) -> None:
+    def __init__(
+        self, *, requests: bool = False, keep_attributes: bool = False
+    ) -> None:
+        self._requests = requests
         self._keep_attributes = keep_attributes
         self._buf = bytearray()
         self._pos = 0
@@ -153,11 +163,28 @@ class RespParser:
         while True:
             if self._bulk_kind:
                 value = self._read_blob()
+            elif self._requests and not self._stack:
+                if self.buffered == 0:
+                    return NEED_MORE
+                if self._buf[self._pos] != _ARRAY:
+                    value = self._read_inline()
+                    if value is NEED_MORE or value:
+                        self._compact()
+                        return value
+                    continue
+                line = self._read_line()
+                if line is None:
+                    return NEED_MORE
+                value = self._start_request(line)
             else:
                 line = self._read_line()
                 if line is None:
                     return NEED_MORE
-                value = self._parse_line(line)
+                value = (
+                    self._parse_request_arg(line)
+                    if self._requests
+                    else (self._parse_line(line))
+                )
             if value is NEED_MORE:
                 return NEED_MORE
             if value is _CONTINUE:
@@ -166,6 +193,36 @@ class RespParser:
             if value is not _CONTINUE:
                 self._compact()
                 return value
+
+    def _read_inline(self) -> Any:
+        end = self._buf.find(b"\n", self._pos)
+        if end < 0:
+            return NEED_MORE
+        line = bytes(self._buf[self._pos : end]).rstrip(b"\r")
+        self._pos = end + 1
+        try:
+            return split_args(line)
+        except ValueError:
+            raise ProtocolError("unbalanced quotes in request") from None
+
+    def _start_request(self, line: bytes) -> Any:
+        n = _parse_int(line[1:], "multibulk length")
+        if n <= 0:
+            # Redis treats "*0" and "*-1" as empty commands and moves on.
+            return _CONTINUE
+        self._stack.append(_Frame(_ARRAY, n))
+        return _CONTINUE
+
+    def _parse_request_arg(self, line: bytes) -> Any:
+        if not line or line[0] != _BULK:
+            got = line[:1].decode("latin-1") or "\\r\\n"
+            raise ProtocolError(f"expected '$', got '{got}'")
+        n = _parse_int(line[1:], "bulk length")
+        if n < 0:
+            raise ProtocolError("invalid bulk length")
+        self._bulk_kind = _BULK
+        self._bulk_len = n
+        return _CONTINUE
 
     def _read_blob(self) -> Any:
         start = self._pos
@@ -269,7 +326,83 @@ class RespParser:
             attrs = {_hashable(items[i]): items[i + 1] for i in range(0, len(items), 2)}
             self._stack.append(_Frame(_ATTRIBUTED, 1, attributes=attrs))
             return _CONTINUE
-        assert frame.kind == _ATTRIBUTED
+        # The only kind left is _ATTRIBUTED: the value after an attribute map.
         if self._keep_attributes:
             return Attributed(items[0], frame.attributes or {})
         return items[0]
+
+
+_ESCAPES: Final = {
+    ord("n"): b"\n",
+    ord("r"): b"\r",
+    ord("t"): b"\t",
+    ord("b"): b"\b",
+    ord("a"): b"\a",
+}
+_HEX: Final = frozenset(b"0123456789abcdefABCDEF")
+_SPACE: Final = frozenset(b" \t\r\n\v\f")
+
+
+def split_args(line: bytes) -> list[bytes]:
+    """Split a command line into arguments using redis-cli quoting rules.
+
+    Double quotes support ``\\n``, ``\\r``, ``\\t``, ``\\b``, ``\\a``
+    and ``\\xHH`` escapes; single quotes only ``\\'``. A closing quote must
+    be followed by whitespace or the end of the line. Raises ValueError for
+    unbalanced quotes.
+    """
+    args: list[bytes] = []
+    i, n = 0, len(line)
+    while True:
+        while i < n and line[i] in _SPACE:
+            i += 1
+        if i >= n:
+            return args
+        current = bytearray()
+        quote = 0
+        while True:
+            if i >= n:
+                if quote:
+                    raise ValueError("unbalanced quotes")
+                break
+            c = line[i]
+            if quote == 0x22:  # inside "..."
+                if (
+                    c == 0x5C
+                    and i + 3 < n
+                    and line[i + 1] == ord("x")
+                    and (line[i + 2] in _HEX and line[i + 3] in _HEX)
+                ):
+                    current.append(int(line[i + 2 : i + 4], 16))
+                    i += 3
+                elif c == 0x5C and i + 1 < n:
+                    i += 1
+                    current += _ESCAPES.get(line[i], bytes([line[i]]))
+                elif c == 0x22:
+                    if i + 1 < n and line[i + 1] not in _SPACE:
+                        raise ValueError("closing quote must be followed by a space")
+                    quote = 0
+                    i += 1
+                    break
+                else:
+                    current.append(c)
+            elif quote == 0x27:  # inside '...'
+                if c == 0x5C and i + 1 < n and line[i + 1] == 0x27:
+                    i += 1
+                    current.append(0x27)
+                elif c == 0x27:
+                    if i + 1 < n and line[i + 1] not in _SPACE:
+                        raise ValueError("closing quote must be followed by a space")
+                    quote = 0
+                    i += 1
+                    break
+                else:
+                    current.append(c)
+            elif c in _SPACE:
+                break
+            elif c in (0x22, 0x27):
+                quote = c
+            else:
+                current.append(c)
+            i += 1
+        args.append(bytes(current))
