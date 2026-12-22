@@ -106,3 +106,67 @@ def test_oversized_header_is_rejected_before_it_completes() -> None:
     parser = HttpParser(max_header=64)
     with pytest.raises(ProtocolError, match="too large"):
         parser.feed(b"HTTP/1.1 200 OK\r\nX: " + b"a" * 100)
+
+
+def chunked(status: int, *chunks: bytes, trailers: tuple[str, ...] = ()) -> bytes:
+    out = f"HTTP/1.1 {status} OK\r\nTransfer-Encoding: chunked\r\n\r\n".encode()
+    for c in chunks:
+        out += f"{len(c):x}\r\n".encode() + c + b"\r\n"
+    out += b"0\r\n"
+    for t in trailers:
+        out += t.encode() + b"\r\n"
+    return out + b"\r\n"
+
+
+def test_chunked_responses() -> None:
+    data = chunked(200, b"hello", b"x" * 300) + chunked(201) + response(202)
+    assert HttpParser().feed(data) == ["200", "201", "202"]
+
+
+def test_chunked_response_split_at_every_byte() -> None:
+    data = chunked(200, b"abc", b"defgh", trailers=("X-Sum: 1",)) + response(204)
+    parser = HttpParser()
+    out: list[str] = []
+    for i in range(len(data)):
+        out += parser.feed(data[i : i + 1])
+    assert out == ["200", "204"]
+
+
+def test_chunk_extensions_are_ignored() -> None:
+    data = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    data += b"3;name=value\r\nabc\r\n0\r\n\r\n"
+    assert HttpParser().feed(data) == ["200"]
+
+
+def test_chunked_wins_over_content_length() -> None:
+    data = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n"
+    data += b"Transfer-Encoding: gzip, chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+    assert HttpParser().feed(data) == ["200"]
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        (b"zz\r\n", "chunk size"),
+        (b"-1\r\n", "chunk size"),
+        (b"1" * 16 + b"\r\n", "chunk size"),
+        (b"1" * 2000, "too long"),
+        (b"3\r\nabcXY", "CRLF"),
+    ],
+)
+def test_bad_chunked_framing(body: bytes, match: str) -> None:
+    head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    with pytest.raises(ProtocolError, match=match):
+        HttpParser().feed(head + body)
+
+
+def test_trailers_are_bounded() -> None:
+    parser = HttpParser(max_header=100)
+    data = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+    with pytest.raises(ProtocolError, match="trailers"):
+        parser.feed(data + b"X-T: " + b"a" * 60 + b"\r\nX-U: " + b"b" * 60 + b"\r\n")
+
+
+def test_unknown_final_transfer_coding_is_rejected() -> None:
+    with pytest.raises(ProtocolError, match="transfer coding"):
+        HttpParser().feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")
