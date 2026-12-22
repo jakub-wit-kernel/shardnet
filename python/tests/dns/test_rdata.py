@@ -10,11 +10,13 @@ from shardnet.dns.errors import TextError, WireError
 from shardnet.dns.name import Name
 from shardnet.dns.rdata import (
     AAAA,
+    CAA,
     CNAME,
     MX,
     NS,
     PTR,
     SOA,
+    SRV,
     TXT,
     A,
     GenericRdata,
@@ -206,3 +208,44 @@ def test_txt_wire_errors() -> None:
         decode_rdata(RRType.TXT, Reader(b""))
     with pytest.raises(WireError, match="truncated"):
         decode_rdata(RRType.TXT, Reader(b"\x05abc"))
+
+
+def test_srv() -> None:
+    rdata = from_text(RRType.SRV, "10 60 5060 sip")
+    assert rdata == SRV(10, 60, 5060, Name.from_text("sip.example.com."))
+    assert rdata.to_text(ORIGIN) == "10 60 5060 sip"
+    check_round_trips(RRType.SRV, rdata)
+    with pytest.raises(TextError, match="SRV port"):
+        from_text(RRType.SRV, "1 2 70000 sip")
+
+
+def test_srv_target_is_never_compressed() -> None:
+    w = Writer()
+    w.name(ORIGIN)
+    SRV(0, 0, 53, ORIGIN).to_wire(w)
+    assert w.getvalue()[13 + 6 :] == b"\x07example\x03com\x00"
+
+
+def test_caa() -> None:
+    rdata = from_text(RRType.CAA, '128 issue "ca.example.net; account=1"')
+    assert rdata == CAA(128, b"issue", b"ca.example.net; account=1")
+    assert isinstance(rdata, CAA)
+    assert rdata.critical
+    assert rdata.to_text() == '128 issue "ca.example.net; account=1"'
+    check_round_trips(RRType.CAA, rdata)
+    assert from_text(RRType.CAA, "0 iodef mailto:x@example.com") == CAA(
+        0, b"iodef", b"mailto:x@example.com"
+    )
+
+
+@pytest.mark.parametrize("text", ['0 "" x', "0 is-sue x", "0 " + "t" * 16 + " x"])
+def test_caa_bad_tag_text(text: str) -> None:
+    with pytest.raises(TextError, match="CAA tag"):
+        from_text(RRType.CAA, text)
+
+
+def test_caa_bad_tag_wire() -> None:
+    with pytest.raises(WireError, match="CAA tag"):
+        decode_rdata(RRType.CAA, Reader(b"\x00\x00value"))
+    with pytest.raises(WireError, match="truncated"):
+        decode_rdata(RRType.CAA, Reader(b"\x00\x09issue"))

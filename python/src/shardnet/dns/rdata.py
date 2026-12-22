@@ -30,11 +30,13 @@ from .wire import Reader, Writer
 
 __all__ = [
     "AAAA",
+    "CAA",
     "CNAME",
     "MX",
     "NS",
     "PTR",
     "SOA",
+    "SRV",
     "TXT",
     "A",
     "GenericRdata",
@@ -333,6 +335,85 @@ class TXT(Rdata):
     @classmethod
     def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
         return cls(tuple(decode_string(t) for t in tokens))
+
+
+@_register(RRType.SRV)
+@dataclass(frozen=True, slots=True)
+class SRV(Rdata):
+    """RFC 2782 service location; the target is never compressed."""
+
+    priority: int
+    weight: int
+    port: int
+    target: Name
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        w.u16(self.priority)
+        w.u16(self.weight)
+        w.u16(self.port)
+        w.name(self.target, compress=False)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        return cls(r.u16(), r.u16(), r.u16(), r.name())
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return (
+            f"{self.priority} {self.weight} {self.port} "
+            f"{_name_text(self.target, origin)}"
+        )
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        _expect(tokens, 4, RRType.SRV)
+        return cls(
+            parse_int(tokens[0], 16, "SRV priority"),
+            parse_int(tokens[1], 16, "SRV weight"),
+            parse_int(tokens[2], 16, "SRV port"),
+            _parse_name(tokens[3], origin),
+        )
+
+
+def _check_caa_tag(tag: bytes, error: type[Exception]) -> None:
+    if not 1 <= len(tag) <= 15 or not tag.isalnum() or not tag.isascii():
+        raise error(f"CAA tag must be 1-15 ASCII letters or digits, got {tag!r}")
+
+
+@_register(RRType.CAA)
+@dataclass(frozen=True, slots=True)
+class CAA(Rdata):
+    """RFC 8659 certification authority authorization."""
+
+    flags: int
+    tag: bytes
+    value: bytes
+
+    @property
+    def critical(self) -> bool:
+        return bool(self.flags & 0x80)
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        w.u8(self.flags)
+        w.u8(len(self.tag))
+        w.write(self.tag)
+        w.write(self.value)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        flags = r.u8()
+        tag = r.read(r.u8())
+        _check_caa_tag(tag, WireError)
+        return cls(flags, tag, r.rest())
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return f"{self.flags} {self.tag.decode('ascii')} {quote_string(self.value)}"
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        _expect(tokens, 3, RRType.CAA)
+        tag = tokens[1].text.encode()
+        _check_caa_tag(tag, TextError)
+        return cls(parse_int(tokens[0], 8, "CAA flags"), tag, decode_string(tokens[2]))
 
 
 def decode_rdata(rrtype: int, r: Reader) -> Rdata:
