@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import csv
+import io
 import json
 
 import pytest
 
-from shardnet.bench.render import render, render_json, render_text
+from shardnet.bench.render import (
+    CSV_COLUMNS,
+    render,
+    render_json,
+    render_markdown,
+    render_text,
+)
 from shardnet.bench.result import RunResult, load_runs
 from shardnet.bench.stats import ErrorKind, Recorder
 from shardnet.bench.workload import Workload
@@ -86,3 +94,61 @@ def test_json_report_carries_extra_fields() -> None:
 def test_unknown_format() -> None:
     with pytest.raises(ValueError, match="unknown format"):
         render([make_result()], "yaml")  # type: ignore[arg-type]
+
+
+def test_csv_has_a_header_and_one_row_per_run() -> None:
+    r = make_result(proto="http", conns=4)
+    r.stats.errors["closed"] = 2
+    rows = list(csv.DictReader(io.StringIO(render([r, make_result()], "csv"))))
+    assert len(rows) == 2
+    assert list(rows[0]) == list(CSV_COLUMNS)
+    row = rows[0]
+    assert row["name"] == "r1"
+    assert row["proto"] == "http"
+    assert row["conns"] == "4"
+    assert row["reqs"] == "600"
+    assert float(row["rps"]) == 200
+    assert row["errors"] == "2"
+    assert row["closed"] == "2"
+    assert row["timeout"] == "0"
+    assert float(row["p99_us"]) >= float(row["p50_us"])
+
+
+def test_markdown_matches_bench_sh_columns() -> None:
+    r = make_result(conns=64, depth=16)
+    r.name = ""
+    lines = render([r], "markdown").splitlines()
+    assert lines[0] == (
+        "| proto | conns | size | depth | req/s | MB/s | p50 µs | p99 µs "
+        "| p99.9 µs | errors |"
+    )
+    assert lines[1] == "|---|---|---|---|---|---|---|---|---|---|"
+    assert lines[2].startswith("| tcp | 64 | 64 | 16 | 200 | 0.0 | ")
+    assert "per second" in "\n".join(lines)  # a single run gets its series
+
+
+def test_markdown_adds_run_and_rate_columns_when_used() -> None:
+    a = make_result(rate=1500)
+    b = make_result()
+    b.name = "closed"
+    out = render([a, b], "markdown")
+    header, _, row_a, row_b = out.splitlines()
+    assert header.startswith("| run | proto | conns | size | depth | rate | req/s ")
+    assert row_a.startswith("| r1 | tcp | 32 | 64 | 1 | 1500 | ")
+    assert "| closed | tcp | 32 | 64 | 1 | closed | " in row_b
+    assert "per second" not in out
+
+
+def test_markdown_numbers_use_readme_style() -> None:
+    r = make_result(seconds=1)
+    r.stats.requests = 1_234_567
+    r.stats.elapsed_s = 1.0
+    row = render_markdown([r]).splitlines()[2]
+    assert "| 1,234,567 |" in row
+
+
+def test_markdown_series_table() -> None:
+    out = render_markdown([make_result()], series=True)
+    assert "**r1**, per second:" in out
+    assert "| second | req/s | MB/s | p50 µs | p99 µs | errors |" in out
+    assert "| 2 | 300 | " in out

@@ -12,6 +12,8 @@ tool can be pasted side by side.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
@@ -20,8 +22,17 @@ from shardnet.common.netutil import format_address
 
 from .charts import latency_chart, sparkline
 from .result import FORMAT_VERSION, RunResult
+from .stats import ErrorKind
 
-__all__ = ["FORMATS", "render", "render_json", "render_text"]
+__all__ = [
+    "CSV_COLUMNS",
+    "FORMATS",
+    "render",
+    "render_csv",
+    "render_json",
+    "render_markdown",
+    "render_text",
+]
 
 Format = Literal["text", "json", "csv", "markdown"]
 FORMATS: tuple[str, ...] = ("text", "json", "csv", "markdown")
@@ -86,6 +97,126 @@ def render_json(
     return json.dumps(doc, indent=2)
 
 
+CSV_COLUMNS = (
+    "name",
+    "proto",
+    "host",
+    "port",
+    "conns",
+    "depth",
+    "size",
+    "rate",
+    "processes",
+    "duration",
+    "reqs",
+    "rps",
+    "mbps",
+    "p50_us",
+    "p90_us",
+    "p99_us",
+    "p999_us",
+    "max_us",
+    "mean_us",
+    "errors",
+    "lost",
+    *(k.value for k in ErrorKind),
+)
+
+
+def render_csv(results: Sequence[RunResult]) -> str:
+    """One CSV row per run, with a header; numbers are not localised."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(CSV_COLUMNS)
+    for r in results:
+        w = r.workload
+        m = r.metrics()
+        writer.writerow(
+            [
+                r.name,
+                w.proto,
+                w.host,
+                w.port,
+                w.conns,
+                w.effective_depth,
+                w.size,
+                f"{w.rate:g}",
+                w.processes,
+                f"{r.stats.elapsed_s:.3f}",
+                r.stats.requests,
+                f"{m['rps']:.1f}",
+                f"{m['mbps']:.3f}",
+                *(f"{m[k]:.1f}" for k in ("p50_us", "p90_us", "p99_us", "p999_us")),
+                f"{m['max_us']:.1f}",
+                f"{m['mean_us']:.1f}",
+                r.stats.error_total,
+                r.stats.lost,
+                *(r.stats.errors.get(k.value, 0) for k in ErrorKind),
+            ]
+        )
+    return out.getvalue()
+
+
+def _num(value: float) -> str:
+    """README style: thousands separators, one decimal only below 100."""
+    return f"{value:.1f}" if abs(value) < 100 else f"{value:,.0f}"
+
+
+def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(row) + " |" for row in rows]
+    return lines
+
+
+def render_markdown(results: Sequence[RunResult], *, series: bool = False) -> str:
+    """The ``scripts/bench.sh`` table, plus run names and rates when used.
+
+    With ``series``, each run also gets a per-second table.
+    """
+    named = any(r.name for r in results)
+    open_loop = any(not r.workload.closed_loop for r in results)
+    header = ["proto", "conns", "size", "depth"]
+    if open_loop:
+        header.append("rate")
+    header += ["req/s", "MB/s", "p50 µs", "p99 µs", "p99.9 µs", "errors"]
+    if named:
+        header.insert(0, "run")
+    rows = []
+    for r in results:
+        w = r.workload
+        m = r.metrics()
+        row = [w.proto, str(w.conns), str(w.size), str(w.effective_depth)]
+        if open_loop:
+            row.append(f"{w.rate:g}" if w.rate else "closed")
+        row += [_num(m[k]) for k in ("rps", "mbps", "p50_us", "p99_us", "p999_us")]
+        row.append(str(r.stats.error_total + r.stats.lost))
+        if named:
+            row.insert(0, r.label)
+        rows.append(row)
+    lines = _table(header, rows)
+    if series:
+        for r in results:
+            summaries = r.stats.series.summaries()
+            if not summaries:
+                continue
+            lines += ["", f"**{r.label}**, per second:", ""]
+            lines += _table(
+                ["second", "req/s", "MB/s", "p50 µs", "p99 µs", "errors"],
+                [
+                    [
+                        str(s.second),
+                        _num(s.rps),
+                        _num(s.mbps),
+                        _num(s.p50_us),
+                        _num(s.p99_us),
+                        str(s.errors),
+                    ]
+                    for s in summaries
+                ],
+            )
+    return "\n".join(lines)
+
+
 def render(
     results: Sequence[RunResult],
     fmt: Format,
@@ -100,4 +231,8 @@ def render(
         )
     if fmt == "json":
         return render_json(results)
+    if fmt == "csv":
+        return render_csv(results)
+    if fmt == "markdown":
+        return render_markdown(results, series=len(results) == 1)
     raise ValueError(f"unknown format {fmt!r} (valid: {', '.join(FORMATS)})")
