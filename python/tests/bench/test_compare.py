@@ -17,6 +17,7 @@ from shardnet.bench.compare import (
     metric_name,
     parse_min_delta,
     parse_threshold,
+    render_comparison,
 )
 from shardnet.bench.result import RunResult
 from shardnet.bench.stats import Recorder
@@ -200,3 +201,58 @@ def test_parse_min_delta(text: str, expected: tuple[str, float]) -> None:
 def test_bad_min_delta(text: str) -> None:
     with pytest.raises(ConfigError):
         parse_min_delta(text)
+
+
+def test_text_table_is_aligned_and_summarised() -> None:
+    cmp = compare_runs(
+        [run(name="a")],
+        [run(requests=800, latency_us=150, name="a")],
+        [parse_threshold("rps=-5%"), parse_threshold("p99=10%")],
+    )
+    lines = render_comparison(cmp).splitlines()
+    assert lines[0].split() == [
+        "run",
+        "metric",
+        "base",
+        "new",
+        "change",
+        "limit",
+        "status",
+    ]
+    rps = next(line for line in lines if " rps " in line)
+    assert rps.startswith("a ")
+    assert "1,000" in rps
+    assert "800" in rps
+    assert "-20.0%" in rps
+    assert rps.endswith("REGRESSED")
+    p50 = next(line for line in lines if "p50_us" in line)
+    assert p50.split()[0] == "p50_us"  # the run name is not repeated
+    assert lines[-1] == "2 regressions"
+
+
+def test_text_lists_unmatched_runs() -> None:
+    cmp = compare_runs([run(name="x"), run(name="y")], [run(name="y"), run(name="z")])
+    out = render_comparison(cmp)
+    assert "missing from new: x" in out
+    assert "only in new: z" in out
+    assert out.endswith("no regressions")
+
+
+def test_new_errors_show_as_new() -> None:
+    cmp = compare_runs([run()], [run(errors=4)], [parse_threshold("errors=0")])
+    line = next(x for x in render_comparison(cmp).splitlines() if "errors" in x)
+    assert " new " in line
+    assert line.endswith("REGRESSED")
+
+
+def test_markdown_table() -> None:
+    cmp = compare_runs([run()], [run()], [parse_threshold("p99=10%")])
+    lines = render_comparison(cmp, "markdown").splitlines()
+    assert lines[0] == "| run | metric | base | new | change | limit | status |"
+    assert lines[1] == "|---|---|---:|---:|---:|---:|---|"
+    assert lines[-1] == "no regressions"
+
+
+def test_unknown_comparison_format() -> None:
+    with pytest.raises(ValueError, match="unknown format"):
+        render_comparison(compare_runs([run()], [run()]), "html")

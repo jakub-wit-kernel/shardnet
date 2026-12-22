@@ -37,6 +37,7 @@ __all__ = [
     "metric_name",
     "parse_min_delta",
     "parse_threshold",
+    "render_comparison",
 ]
 
 _ALIASES = {
@@ -244,3 +245,71 @@ def compare_runs(
                 )
             )
     return Comparison(deltas, missing, added)
+
+
+def _fmt_value(metric: str, value: float) -> str:
+    if metric.endswith("_us") or metric == "mbps":
+        return f"{value:,.1f}"
+    return f"{value:,.0f}"
+
+
+def _fmt_change(delta: Delta) -> str:
+    change = delta.change
+    if math.isinf(change):
+        return "new"
+    return f"{change * 100:+.1f}%"
+
+
+def _rows(cmp: Comparison) -> list[list[str]]:
+    rows = []
+    previous = None
+    for d in cmp.deltas:
+        rows.append(
+            [
+                d.run if d.run != previous else "",
+                d.metric,
+                _fmt_value(d.metric, d.base),
+                _fmt_value(d.metric, d.new),
+                _fmt_change(d),
+                d.threshold.describe() if d.threshold else "",
+                d.status,
+            ]
+        )
+        previous = d.run
+    return rows
+
+
+_HEADER = ["run", "metric", "base", "new", "change", "limit", "status"]
+_RIGHT = {2, 3, 4, 5}  # numeric columns
+
+
+def _footer(cmp: Comparison) -> list[str]:
+    lines = [f"missing from new: {label}" for label in cmp.missing]
+    lines += [f"only in new: {label}" for label in cmp.added]
+    n = len(cmp.regressions)
+    lines.append(f"{n} regression{'s' if n != 1 else ''}" if n else "no regressions")
+    return lines
+
+
+def render_comparison(cmp: Comparison, fmt: str = "text") -> str:
+    """The diff as an aligned text table or a Markdown table."""
+    rows = _rows(cmp)
+    if fmt == "markdown":
+        lines = ["| " + " | ".join(_HEADER) + " |"]
+        lines.append(
+            "|"
+            + "".join("---:|" if i in _RIGHT else "---|" for i in range(len(_HEADER)))
+        )
+        lines += ["| " + " | ".join(row) + " |" for row in rows]
+        return "\n".join([*lines, "", *_footer(cmp)])
+    if fmt != "text":
+        raise ValueError(f"unknown format {fmt!r} (valid: text, markdown)")
+    widths = [max(len(r[i]) for r in [_HEADER, *rows]) for i in range(len(_HEADER))]
+
+    def line(cells: Sequence[str]) -> str:
+        return "  ".join(
+            c.rjust(w) if i in _RIGHT else c.ljust(w)
+            for i, (c, w) in enumerate(zip(cells, widths, strict=True))
+        ).rstrip()
+
+    return "\n".join([line(_HEADER), *(line(r) for r in rows), *_footer(cmp)])

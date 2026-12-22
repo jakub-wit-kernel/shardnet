@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """``shardnet bench``: run a load test, a scenario matrix, or compare runs.
 
+``compare`` exits 1 when a threshold is exceeded, so it can gate CI.
+
 ``run`` takes ``snbench``'s options (``--conns``, ``--depth``, ``--size``,
 ``--duration``, ``--warmup``) plus the protocol, the load model and the
 output format. Like ``snbench`` it exits 1 when no request completed or
@@ -10,6 +12,7 @@ any error occurred, so scripts can rely on the status alone.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -19,9 +22,15 @@ from shardnet.common.errors import ConfigError
 from shardnet.common.log import configure_logging
 from shardnet.common.units import parse_duration, parse_size
 
+from .compare import (
+    compare_runs,
+    parse_min_delta,
+    parse_threshold,
+    render_comparison,
+)
 from .multiproc import WorkerError, run_processes
 from .render import FORMATS, render, render_text
-from .result import RunResult
+from .result import RunResult, load_runs
 from .workload import HTTP_METHODS, PROTOCOLS, Workload
 
 __all__ = ["main"]
@@ -164,6 +173,28 @@ def cmd_run(args: argparse.Namespace) -> int:
     return EXIT_OK if result.ok else EXIT_FAILED
 
 
+def _load_result_file(path: Path) -> list[RunResult]:
+    try:
+        return load_runs(json.loads(path.read_text(encoding="utf-8")))
+    except OSError as e:
+        raise ConfigError(str(path), e.strerror or str(e)) from None
+    except ValueError as e:
+        raise ConfigError(str(path), f"not a bench result: {e}") from None
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    thresholds = [parse_threshold(t) for t in args.threshold]
+    min_deltas = dict(parse_min_delta(t) for t in args.min_delta)
+    base = _load_result_file(args.base)
+    new = _load_result_file(args.new)
+    cmp = compare_runs(base, new, thresholds, min_deltas)
+    if not cmp.deltas:
+        print("shardnet bench: no runs in common to compare", file=sys.stderr)
+        return EXIT_USAGE
+    _write(args.output, render_comparison(cmp, args.format))
+    return EXIT_FAILED if cmp.regressed else EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shardnet bench",
@@ -180,6 +211,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_run_options(run)
     run.set_defaults(handler=cmd_run)
+
+    cmp = sub.add_parser(
+        "compare",
+        help="compare two JSON results",
+        description="Compare two JSON results; exit 1 on a regression.",
+    )
+    cmp.add_argument("base", type=Path, help="baseline JSON (run or report)")
+    cmp.add_argument("new", type=Path, help="new JSON (run or report)")
+    cmp.add_argument(
+        "--threshold",
+        action="append",
+        default=[],
+        metavar="METRIC=LIMIT",
+        help="allowed worsening, e.g. p99=10%%, rps=-5%%, errors=0 (repeatable)",
+    )
+    cmp.add_argument(
+        "--min-delta",
+        action="append",
+        default=[],
+        metavar="METRIC=AMOUNT",
+        help="ignore smaller absolute changes, e.g. p99=20us (repeatable)",
+    )
+    cmp.add_argument("--format", choices=("text", "markdown"), default="text")
+    cmp.add_argument("--output", type=Path, help="write the table here")
+    cmp.set_defaults(handler=cmd_compare)
     return parser
 
 
