@@ -5,7 +5,7 @@ import pytest
 
 from shardnet.dns.errors import WireError
 from shardnet.dns.name import ROOT, Name
-from shardnet.dns.wire import Reader
+from shardnet.dns.wire import MAX_POINTER, Reader, Writer
 
 
 def test_integers_and_bytes() -> None:
@@ -137,3 +137,75 @@ def test_pointer_chain_cannot_exceed_the_name_limit() -> None:
         prev = start
     with pytest.raises(WireError, match="longer than 255"):
         Reader(bytes(data), pos=prev).name()
+
+
+def test_writer_integers() -> None:
+    w = Writer()
+    w.u8(1)
+    w.u16(0x0203)
+    w.u32(0x04050607)
+    w.write(b"x")
+    w.patch_u16(1, 0xBEEF)
+    assert w.getvalue() == b"\x01\xbe\xef\x04\x05\x06\x07x"
+    assert len(w) == 8
+
+
+def test_writer_compresses_repeated_suffixes() -> None:
+    w = Writer()
+    w.name(Name.from_text("www.example.com."))
+    w.name(Name.from_text("mail.EXAMPLE.com."))
+    w.name(Name.from_text("www.example.com."))
+    data = w.getvalue()
+    # 17 bytes, then "mail" + pointer to "example" (offset 4), then a pointer.
+    assert data[17:] == b"\x04mail\xc0\x04\xc0\x00"
+    r = Reader(data)
+    names = [r.name().to_text() for _ in range(3)]
+    assert names == ["www.example.com.", "mail.example.com.", "www.example.com."]
+
+
+def test_compression_keeps_the_first_spelling() -> None:
+    w = Writer()
+    w.name(Name.from_text("Example.COM."))
+    w.name(Name.from_text("example.com."))
+    r = Reader(w.getvalue())
+    r.name()
+    assert r.name().to_text() == "Example.COM."
+
+
+def test_uncompressed_names_are_not_pointer_targets() -> None:
+    w = Writer()
+    w.name(Name.from_text("srv.example."), compress=False)
+    w.name(Name.from_text("srv.example."))
+    w.name(Name.from_text("srv.example."), compress=False)
+    data = w.getvalue()
+    assert len(data) == 13 + 13 + 13
+    assert b"\xc0" not in data
+
+
+def test_root_name_encodes_as_one_zero_byte() -> None:
+    w = Writer()
+    w.name(ROOT)
+    w.name(ROOT)
+    assert w.getvalue() == b"\x00\x00"
+
+
+def test_no_pointer_targets_beyond_14_bits() -> None:
+    w = Writer()
+    w.write(b"\x00" * (MAX_POINTER + 1))
+    w.name(Name.from_text("far.example."))
+    w.name(Name.from_text("far.example."))
+    tail = w.getvalue()[MAX_POINTER + 1 :]
+    assert tail == b"\x03far\x07example\x00" * 2
+
+
+def test_rollback_forgets_names_written_after_the_mark() -> None:
+    w = Writer()
+    w.name(Name.from_text("a.example."))
+    mark = w.mark()
+    w.name(Name.from_text("b.other."))
+    w.rollback(mark)
+    w.name(Name.from_text("c.other."))
+    data = w.getvalue()
+    assert data[mark:] == b"\x01c\x05other\x00"
+    r = Reader(data)
+    assert [r.name().to_text(), r.name().to_text()] == ["a.example.", "c.other."]

@@ -19,7 +19,10 @@ from __future__ import annotations
 from .errors import WireError
 from .name import MAX_NAME_LENGTH, Name
 
-__all__ = ["Reader"]
+__all__ = ["MAX_POINTER", "Reader", "Writer"]
+
+# Pointers have 14 bits, so only names in the first 16 KiB can be targets.
+MAX_POINTER = 0x3FFF
 
 
 class Reader:
@@ -113,3 +116,72 @@ class Reader:
                 raise WireError(f"truncated label at offset {pos}")
             labels.append(data[pos + 1 : pos + 1 + size])
             pos += 1 + size
+
+
+class Writer:
+    """An appending encoder that compresses names against earlier ones.
+
+    The compression table maps each lowercased name suffix to the offset
+    where it was first written. :meth:`mark` and :meth:`rollback` let the
+    message encoder try a record and take it back out when it does not
+    fit, forgetting the suffixes that record introduced.
+    """
+
+    __slots__ = ("_names", "buf")
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self._names: dict[tuple[bytes, ...], int] = {}
+
+    def __len__(self) -> int:
+        return len(self.buf)
+
+    def getvalue(self) -> bytes:
+        return bytes(self.buf)
+
+    def u8(self, value: int) -> None:
+        self.buf.append(value)
+
+    def u16(self, value: int) -> None:
+        self.buf += value.to_bytes(2, "big")
+
+    def u32(self, value: int) -> None:
+        self.buf += value.to_bytes(4, "big")
+
+    def write(self, data: bytes) -> None:
+        self.buf += data
+
+    def patch_u16(self, offset: int, value: int) -> None:
+        self.buf[offset : offset + 2] = value.to_bytes(2, "big")
+
+    def name(self, name: Name, *, compress: bool = True) -> None:
+        """Append ``name``; with ``compress``, point at an earlier copy.
+
+        Names written without ``compress`` (RFC 3597 forbids compressing
+        names inside rdata of types defined after RFC 1035) are not added
+        to the table either, so nothing ever points into them.
+        """
+        labels = name.labels
+        key = name.key
+        for i, label in enumerate(labels):
+            if compress:
+                suffix = key[i:]
+                target = self._names.get(suffix)
+                if target is not None:
+                    self.u16(0xC000 | target)
+                    return
+                if len(self.buf) <= MAX_POINTER:
+                    self._names[suffix] = len(self.buf)
+            self.buf.append(len(label))
+            self.buf += label
+        self.buf.append(0)
+
+    def mark(self) -> int:
+        return len(self.buf)
+
+    def rollback(self, mark: int) -> None:
+        """Drop everything written since ``mark``, including table entries."""
+        del self.buf[mark:]
+        stale = [key for key, offset in self._names.items() if offset >= mark]
+        for key in stale:
+            del self._names[key]
