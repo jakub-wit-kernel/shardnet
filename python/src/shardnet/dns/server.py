@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 from collections.abc import Coroutine
 from typing import Any, Protocol, cast
 
 from shardnet.common.log import get_logger
-from shardnet.common.netutil import bind_udp
+from shardnet.common.netutil import bind_tcp, bind_udp
 
 from .constants import Flag, Opcode, Rcode, RRType
 from .errors import WireError
@@ -131,7 +132,15 @@ class _UdpProtocol(asyncio.DatagramProtocol):
 
 
 class DnsServer:
-    """Serves a :class:`QueryHandler` over UDP and TCP on one port."""
+    """Serves a :class:`QueryHandler` over UDP and TCP on one port.
+
+    TCP connections may carry any number of queries (RFC 7766); each is
+    answered before the next is read. A connection is closed after
+    ``tcp_idle_timeout`` seconds without a complete query, so idle or
+    trickling clients cannot hold slots, and at most ``max_connections``
+    are served at once. ``stop()`` drains: it stops reading new queries,
+    lets those already being answered finish, then closes everything.
+    """
 
     def __init__(
         self,
@@ -141,27 +150,48 @@ class DnsServer:
         *,
         udp_payload: int = DEFAULT_UDP_PAYLOAD,
         max_pending: int = 1024,
+        max_connections: int = 256,
+        tcp_idle_timeout: float = 10.0,
     ) -> None:
         self.handler = handler
         self.host = host
         self.port = port
         self.udp_payload = udp_payload
         self.max_pending = max_pending
+        self.max_connections = max_connections
+        self.tcp_idle_timeout = tcp_idle_timeout
         self.dropped = 0
         self._udp: _UdpProtocol | None = None
+        self._tcp: asyncio.Server | None = None
         self._pending: set[asyncio.Task[None]] = set()
+        self._connections: set[asyncio.Task[Any]] = set()
         self._accepting = False
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
-        udp_sock = bind_udp(self.host, self.port)
-        self.port = udp_sock.getsockname()[1]
+        tcp_sock, udp_sock = self._bind_pair()
+        self.port = tcp_sock.getsockname()[1]
         _, protocol = await loop.create_datagram_endpoint(
             lambda: _UdpProtocol(self), sock=udp_sock
         )
         self._udp = protocol
+        self._tcp = await asyncio.start_server(self._tcp_client, sock=tcp_sock)
         self._accepting = True
-        log.info("dns listening on %s:%d", self.host, self.port)
+        log.info("dns listening on %s:%d (udp+tcp)", self.host, self.port)
+
+    def _bind_pair(self) -> tuple[socket.socket, socket.socket]:
+        # With port 0 the kernel picks a free TCP port, but the same UDP
+        # port may be taken; try a few times before giving up.
+        attempts = 1 if self.port else 16
+        while True:
+            attempts -= 1
+            tcp_sock = bind_tcp(self.host, self.port)
+            try:
+                return tcp_sock, bind_udp(self.host, tcp_sock.getsockname()[1])
+            except OSError:
+                tcp_sock.close()
+                if attempts <= 0:
+                    raise
 
     def udp_datagram(self, data: bytes, addr: tuple[str | int, ...]) -> None:
         # Each query runs as its own task so a slow upstream lookup does
@@ -185,15 +215,69 @@ class DnsServer:
             with contextlib.suppress(OSError):
                 transport.sendto(reply, addr)
 
+    async def _tcp_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        task = asyncio.current_task()
+        if not self._accepting or len(self._connections) >= self.max_connections:
+            self.dropped += 1
+            writer.close()
+            return
+        if task is not None:
+            self._connections.add(task)
+        try:
+            while self._accepting:
+                async with asyncio.timeout(self.tcp_idle_timeout):
+                    length = int.from_bytes(await reader.readexactly(2), "big")
+                    data = await reader.readexactly(length)
+                reply = await self._tcp_query(data)
+                if reply is None:
+                    break
+                writer.write(len(reply).to_bytes(2, "big") + reply)
+                async with asyncio.timeout(self.tcp_idle_timeout):
+                    await writer.drain()
+        except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            if task is not None:
+                self._connections.discard(task)
+            writer.close()
+
+    async def _tcp_query(self, data: bytes) -> bytes | None:
+        # Run as a tracked task so stop() waits for it like a UDP query.
+        result: list[bytes | None] = []
+
+        async def run() -> None:
+            result.append(
+                await handle_wire(
+                    self.handler, data, tcp=True, udp_payload=self.udp_payload
+                )
+            )
+
+        task = asyncio.ensure_future(run())
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+        await asyncio.shield(task)
+        return result[0]
+
     async def stop(self, drain: float = 5.0) -> None:
         """Stop taking queries, let pending ones finish, then close."""
         self._accepting = False
+        if self._tcp is not None:
+            self._tcp.close()
         if self._pending:
             _, late = await asyncio.wait(set(self._pending), timeout=drain)
             for task in late:
                 task.cancel()
             if late:
                 await asyncio.wait(late)
+        for task in list(self._connections):
+            task.cancel()
+        if self._connections:
+            await asyncio.wait(set(self._connections))
+        if self._tcp is not None:
+            await self._tcp.wait_closed()
+            self._tcp = None
         if self._udp is not None and self._udp.transport is not None:
             self._udp.transport.close()
         self._udp = None

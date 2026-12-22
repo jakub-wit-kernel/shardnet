@@ -12,7 +12,7 @@ from shardnet.dns.constants import Flag, Opcode, Rcode, RRType
 from shardnet.dns.message import Edns, Message, Question
 from shardnet.dns.name import Name
 from shardnet.dns.server import DnsServer, handle_wire
-from shardnet.dns.transport import Server, new_query_id, udp_exchange
+from shardnet.dns.transport import Server, new_query_id, tcp_exchange, udp_exchange
 from shardnet.dns.zone import Zone
 from shardnet.dns.zonefile import parse_zone_text
 
@@ -198,3 +198,145 @@ async def test_server_drops_queries_over_the_pending_limit() -> None:
         gate.set()
         await srv.stop(1)
     assert srv.dropped == 3
+
+
+async def tcp_connect(port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.open_connection("127.0.0.1", port)
+
+
+async def tcp_send(writer: asyncio.StreamWriter, msg: Message) -> None:
+    data = msg.to_wire()
+    writer.write(len(data).to_bytes(2, "big") + data)
+    await writer.drain()
+
+
+async def tcp_recv(reader: asyncio.StreamReader) -> Message:
+    async with asyncio.timeout(2):
+        length = int.from_bytes(await reader.readexactly(2), "big")
+        return Message.from_wire(await reader.readexactly(length))
+
+
+async def test_tcp_answer_is_not_truncated(server: DnsServer) -> None:
+    resp = await tcp_exchange(
+        query("big.example.com.", RRType.TXT), Server("127.0.0.1", server.port), 2
+    )
+    assert Flag.TC not in resp.flags
+    assert len(resp.answer) == 30
+
+
+async def test_several_queries_on_one_connection(server: DnsServer) -> None:
+    reader, writer = await tcp_connect(server.port)
+    try:
+        queries = [
+            query("www.example.com."),
+            query("nope.example.com."),
+            query("ns1.example.com."),
+        ]
+        for q in queries:  # pipelined: all sent before any answer is read
+            await tcp_send(writer, q)
+        replies = [await tcp_recv(reader) for _ in queries]
+    finally:
+        writer.close()
+    assert [r.id for r in replies] == [q.id for q in queries]
+    assert [r.rcode for r in replies] == [Rcode.NOERROR, Rcode.NXDOMAIN, Rcode.NOERROR]
+
+
+async def test_tcp_formerr_keeps_the_connection(server: DnsServer) -> None:
+    reader, writer = await tcp_connect(server.port)
+    try:
+        bad = bytes.fromhex("0007 0000 0001 0000 0000 0000") + b"\x03ab"
+        writer.write(len(bad).to_bytes(2, "big") + bad)
+        assert (await tcp_recv(reader)).rcode == Rcode.FORMERR
+        await tcp_send(writer, query("www.example.com."))
+        assert len((await tcp_recv(reader)).answer) == 1
+    finally:
+        writer.close()
+
+
+async def test_tcp_runt_message_closes_the_connection(server: DnsServer) -> None:
+    reader, writer = await tcp_connect(server.port)
+    try:
+        writer.write(b"\x00\x03abc")
+        async with asyncio.timeout(2):
+            assert await reader.read() == b""
+    finally:
+        writer.close()
+
+
+async def test_idle_tcp_connection_is_closed() -> None:
+    srv = DnsServer(make_authority(), "127.0.0.1", 0, tcp_idle_timeout=0.2)
+    await srv.start()
+    try:
+        reader, writer = await tcp_connect(srv.port)
+        writer.write(b"\x00\x40partial")  # a length prefix and then a stall
+        async with asyncio.timeout(2):
+            assert await reader.read() == b""
+        writer.close()
+    finally:
+        await srv.stop(1)
+
+
+async def test_tcp_connection_limit() -> None:
+    srv = DnsServer(make_authority(), "127.0.0.1", 0, max_connections=1)
+    await srv.start()
+    try:
+        r1, w1 = await tcp_connect(srv.port)
+        await tcp_send(w1, query("www.example.com."))
+        await tcp_recv(r1)  # the first connection is being served
+        r2, w2 = await tcp_connect(srv.port)
+        async with asyncio.timeout(2):
+            assert await r2.read() == b""
+        assert srv.dropped == 1
+        w1.close()
+        w2.close()
+    finally:
+        await srv.stop(1)
+
+
+async def test_stop_drains_queries_in_flight() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Slow:
+        async def resolve(self, query: Message) -> Message:
+            started.set()
+            await release.wait()
+            return query.make_response()
+
+    srv = DnsServer(Slow(), "127.0.0.1", 0)
+    await srv.start()
+    reader, writer = await tcp_connect(srv.port)
+    q = query("www.example.com.")
+    await tcp_send(writer, q)
+    await started.wait()
+    stopping = asyncio.ensure_future(srv.stop(5))
+    release.set()
+    reply = await tcp_recv(reader)
+    await stopping
+    writer.close()
+    assert reply.id == q.id
+
+
+async def test_stop_cancels_queries_after_the_drain_period() -> None:
+    started = asyncio.Event()
+
+    class Stuck:
+        async def resolve(self, query: Message) -> Message:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    srv = DnsServer(Stuck(), "127.0.0.1", 0)
+    await srv.start()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.sendto(query("www.example.com.").to_wire(), ("127.0.0.1", srv.port))
+        await started.wait()
+    async with asyncio.timeout(2):
+        await srv.stop(0.05)
+
+
+async def test_udp_and_tcp_share_the_port(server: DnsServer) -> None:
+    target = Server("127.0.0.1", server.port)
+    udp = await udp_exchange(query("www.example.com."), target, 2)
+    tcp = await tcp_exchange(query("www.example.com."), target, 2)
+    assert udp.answer == tcp.answer
