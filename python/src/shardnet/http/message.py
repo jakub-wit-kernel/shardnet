@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlsplit
 
 from .errors import HttpError
 from .flow import ByteStream
+from .forms import MultiDict, parse_header_params, parse_urlencoded
 from .headers import HeaderInput, Headers
 from .parser import RequestHead
 
@@ -57,7 +58,9 @@ class Request:
         if url is not None:
             self.query_string = url.query
         self.path = unquote(self.raw_path, errors="replace")
+        self.max_form_fields = 1000
         self._body_cache: bytes | None = None
+        self._query: MultiDict[str] | None = None
 
     @property
     def host(self) -> str:
@@ -70,6 +73,31 @@ class Request:
             if authority:
                 return authority
         return self.headers.get("host") or ""
+
+    @property
+    def content_type(self) -> str:
+        """The lower-cased media type of the body, without parameters."""
+        return parse_header_params(self.headers.get("content-type") or "")[0]
+
+    @property
+    def query(self) -> MultiDict[str]:
+        """The parsed query string (parsed once, on first use)."""
+        if self._query is None:
+            self._query = parse_urlencoded(
+                self.query_string, max_fields=self.max_form_fields
+            )
+        return self._query
+
+    async def form(self) -> MultiDict[str]:
+        """Fields of an ``application/x-www-form-urlencoded`` body."""
+        if self.content_type != "application/x-www-form-urlencoded":
+            raise HttpError(415, "expected a form body")
+        body = await self.read()
+        try:
+            text = body.decode("ascii")
+        except UnicodeDecodeError:
+            raise HttpError(400, "form body must be percent-encoded") from None
+        return parse_urlencoded(text, max_fields=self.max_form_fields)
 
     async def read(self) -> bytes:
         """The whole body; 413 past ``max_body``. Safe to call twice."""
@@ -85,7 +113,7 @@ class Request:
 
     async def json(self) -> Any:
         """The body parsed as JSON; 415 for another media type, 400 if bad."""
-        media = (self.headers.get("content-type") or "").split(";")[0].strip().lower()
+        media = self.content_type
         if media != "application/json" and not media.endswith("+json"):
             raise HttpError(415, "expected application/json")
         try:
