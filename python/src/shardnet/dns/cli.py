@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """``shardnet dns``: run a DNS server or query one.
 
+``shardnet dns serve`` answers authoritatively for ``--zone`` files and
+forwards other recursive queries to ``--forward`` upstreams. Once both
+UDP and TCP listen it prints ``listening dns=<port>``; SIGINT or SIGTERM
+drain it.
+
 ``shardnet dns query`` takes dig's argument style, so muscle memory
 works::
 
@@ -20,13 +25,16 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from shardnet.common.lifecycle import run_service
+from shardnet.common.log import configure_logging
 from shardnet.common.netutil import parse_address
 
 from .client import StubResolver
 from .constants import type_from_text
 from .dig import format_message, format_short
-from .errors import TextError
+from .errors import DnsError, TextError
 from .name import Name
+from .service import DnsConfig, DnsService, ZoneSource
 from .transport import QueryError, Server
 
 __all__ = ["main"]
@@ -125,11 +133,80 @@ def _add_query_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     p.add_argument("--tries", type=int, default=2, help="tries before giving up")
 
 
+def _add_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser("serve", help="run an authoritative and/or forwarding server")
+    p.add_argument("--host", default="127.0.0.1", help="address to listen on")
+    p.add_argument("--port", type=int, default=53, help="UDP and TCP port (0: any)")
+    p.add_argument(
+        "--zone",
+        action="append",
+        default=[],
+        metavar="[ORIGIN=]FILE",
+        help="zone file to serve (repeatable)",
+    )
+    p.add_argument(
+        "--forward",
+        action="append",
+        default=[],
+        metavar="ADDR[:PORT]",
+        help="upstream resolver for other names (repeatable)",
+    )
+    p.add_argument("--cache-size", type=int, default=10000, help="cache entries")
+    p.add_argument("--min-ttl", type=int, default=0, help="lower TTL bound in cache")
+    p.add_argument(
+        "--max-ttl", type=int, default=86400, help="upper TTL bound in cache"
+    )
+    p.add_argument(
+        "--upstream-timeout", type=float, default=2.0, help="seconds per upstream try"
+    )
+    p.add_argument("--drain", type=float, default=5.0, help="seconds to drain on stop")
+    p.add_argument("--log-level", default="info", help="error, warn, info or debug")
+
+
+def _serve_config(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> DnsConfig:
+    if not ns.zone and not ns.forward:
+        parser.error("give at least one --zone or --forward")
+    if ns.cache_size < 1 or not 0 <= ns.min_ttl <= ns.max_ttl:
+        parser.error("need --cache-size >= 1 and 0 <= --min-ttl <= --max-ttl")
+    try:
+        return DnsConfig(
+            host=ns.host,
+            port=ns.port,
+            zones=[ZoneSource.parse(text) for text in ns.zone],
+            forwarders=[_server(text) for text in ns.forward],
+            cache_size=ns.cache_size,
+            min_ttl=ns.min_ttl,
+            max_ttl=ns.max_ttl,
+            upstream_timeout=ns.upstream_timeout,
+        )
+    except ValueError as e:
+        parser.error(str(e))
+
+
+async def _serve(service: DnsService, drain: float) -> None:
+    def ready() -> None:
+        print(f"listening dns={service.port}", flush=True)
+
+    await run_service(service, drain=drain, on_ready=ready)
+
+
+def _run_serve(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
+    config = _serve_config(parser, ns)
+    configure_logging(ns.log_level)
+    try:
+        asyncio.run(_serve(DnsService(config), ns.drain))
+    except (DnsError, OSError) as e:
+        print(f"shardnet dns: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shardnet dns", description="Run a DNS server or query one."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    _add_serve_parser(sub)
     _add_query_parser(sub)
     return parser
 
@@ -149,4 +226,6 @@ def _run_query(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(argv)
+    if ns.command == "serve":
+        return _run_serve(parser, ns)
     return _run_query(parser, ns)

@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import signal
+import socket
 import sys
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 
+from shardnet.common.netutil import free_port
 from shardnet.dns.authority import Authority
 from shardnet.dns.cli import EXIT_NO_REPLY, main, parse_query_words
-from shardnet.dns.constants import RRType
+from shardnet.dns.constants import Flag, Rcode, RRType
+from shardnet.dns.message import Message, Question
 from shardnet.dns.name import Name
 from shardnet.dns.server import DnsServer
-from shardnet.dns.transport import Server
+from shardnet.dns.transport import Server, new_query_id, tcp_exchange, udp_exchange
 from shardnet.dns.zone import Zone
 from shardnet.dns.zonefile import parse_zone_text
 
@@ -117,9 +122,6 @@ async def test_query_nxdomain_still_exits_0(server_port: int) -> None:
 
 
 async def test_query_without_reply_exits_9() -> None:
-    import socket
-
-    from shardnet.common.netutil import free_port
 
     port = free_port(kind=socket.SOCK_DGRAM)
     code, _, err = await run_cli(
@@ -133,3 +135,92 @@ async def test_query_without_reply_exits_9() -> None:
     )
     assert code == EXIT_NO_REPLY
     assert "no reply" in err
+
+
+class ServeProcess:
+    """A ``shardnet dns serve`` subprocess and the port it reported."""
+
+    def __init__(self, proc: asyncio.subprocess.Process, port: int) -> None:
+        self.proc = proc
+        self.port = port
+
+    @classmethod
+    async def start(cls, *args: str) -> ServeProcess:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "shardnet", "dns", "serve", "--port", "0", *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )  # fmt: skip
+        assert proc.stdout is not None
+        async with asyncio.timeout(15):
+            line = (await proc.stdout.readline()).decode()
+        assert line.startswith("listening dns="), line
+        return cls(proc, int(line.split("=", 1)[1]))
+
+    async def ask(self, name: str, tcp: bool = False) -> Message:
+        query = Message(
+            id=new_query_id(),
+            flags=Flag.RD,
+            questions=[Question(Name.from_text(name), RRType.A)],
+        )
+        server = Server("127.0.0.1", self.port)
+        return await (tcp_exchange if tcp else udp_exchange)(query, server, 2)
+
+    async def stop(self) -> int:
+        if self.proc.returncode is None:
+            self.proc.send_signal(signal.SIGTERM)
+        async with asyncio.timeout(15):
+            return await self.proc.wait()
+
+
+@pytest.fixture
+def zone_file(tmp_path: Path) -> Path:
+    path = tmp_path / "example.zone"
+    path.write_text(ZONE)
+    return path
+
+
+async def test_serve_answers_and_drains_on_sigterm(zone_file: Path) -> None:
+    server = await ServeProcess.start("--zone", str(zone_file))
+    try:
+        udp = await server.ask("www.example.com.")
+        tcp = await server.ask("www.example.com.", tcp=True)
+        refused = await server.ask("www.example.org.")
+    finally:
+        code = await server.stop()
+    assert code == 0
+    assert Flag.AA in udp.flags
+    assert len(udp.answer) == len(tcp.answer) == 2
+    assert refused.rcode == Rcode.REFUSED
+
+
+async def test_serve_forwards_with_cache(zone_file: Path) -> None:
+    from .fakes import FakeUpstream, answer
+
+    async with FakeUpstream(answer("www.example.org. 60 IN A 192.0.2.80")) as up:
+        server = await ServeProcess.start(
+            "--zone", f"example.com={zone_file}", "--forward", f"127.0.0.1:{up.port}",
+            "--cache-size", "100",
+        )  # fmt: skip
+        try:
+            first = await server.ask("www.example.org.")
+            second = await server.ask("www.example.org.")
+        finally:
+            assert await server.stop() == 0
+    assert first.answer[0].rdata.to_text() == "192.0.2.80"
+    assert second.answer == first.answer
+    assert len(up.received) == 1
+
+
+async def test_serve_reports_a_bad_zone(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.zone"
+    bad.write_text("$ORIGIN example.com.\n$TTL 1\nwww A 192.0.2.1\n")
+    code, out, err = await run_cli("serve", "--port", "0", "--zone", str(bad))
+    assert code == 1
+    assert "0 SOA records" in err
+    assert "listening" not in out
+
+
+async def test_serve_needs_zones_or_upstreams() -> None:
+    code, _, err = await run_cli("serve", "--port", "0")
+    assert code == 2
+    assert "--zone or --forward" in err
