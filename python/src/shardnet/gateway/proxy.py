@@ -59,7 +59,7 @@ from .forwarding import (
 from .metrics import NO_ROUTE, GatewayMetrics
 from .paths import PathError, RequestPath, normalize
 from .pool import ConnectionPool
-from .retry import Attempt, Failure
+from .retry import Attempt, Failure, may_retry
 from .state import GatewayState, Route
 from .upstream import (
     ConnectError,
@@ -308,6 +308,10 @@ class _Exchange:
         self.endpoint.inflight -= 1
 
 
+def _noop() -> None:
+    return None
+
+
 class _ResponseBody:
     """The upstream response body, streamed to the client by the server."""
 
@@ -351,6 +355,11 @@ class _ResponseBody:
     async def aclose(self) -> None:
         """Called by the server once it is done with the body, in all cases."""
         await self._close(ok=self._body.at_eof)
+
+    async def discard(self) -> None:
+        """Drop a response that will be retried instead of sent."""
+        self._on_close = _noop
+        await self._close(ok=False)
 
     async def _close(self, ok: bool) -> None:
         self._cancel_watchdog()
@@ -495,15 +504,42 @@ class Proxy:
             hash_key=key,
             scope=scope,
         )
-        ep = upstream.pick(self._clock(), set(), key)
-        if ep is None:
-            raise GatewayError(
-                503, f"upstream {upstream.name!r} has no available endpoint"
-            )
-        try:
-            return await self._attempt(call, ep)
-        except _AttemptFailedError as e:
-            raise e.error from None
+        upstream.budget.record_request()
+        tried: set[str] = set()
+        retries = 0
+        while True:
+            ep = upstream.pick(self._clock(), tried, key)
+            if ep is None:
+                raise GatewayError(
+                    503, f"upstream {upstream.name!r} has no available endpoint"
+                )
+            tried.add(ep.key)
+            try:
+                response = await self._attempt(call, ep)
+            except _AttemptFailedError as e:
+                if not self._may_retry(call, e.failure, retries):
+                    raise e.error from None
+            else:
+                if response.status not in cfg.retry_statuses or not self._may_retry(
+                    call, Failure.STATUS, retries
+                ):
+                    return response
+                if isinstance(response.stream, _ResponseBody):
+                    await response.stream.discard()
+            retries += 1
+            if self._metrics is not None:
+                self._metrics.retries.labels(route.name, upstream.name).inc()
+            delay = route.backoff.delay(retries)
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+    def _may_retry(self, call: _Call, failure: Failure, retries: int) -> bool:
+        """Whether another attempt is allowed, spending retry budget if so."""
+        return (
+            retries < call.route.config.retries
+            and may_retry(call.attempt, failure)
+            and call.route.upstream.budget.try_retry()
+        )
 
     async def _attempt(self, call: _Call, ep: Endpoint) -> Response:
         route, request = call.route, call.request
