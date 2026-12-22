@@ -7,6 +7,11 @@ clamped to ``[min_ttl, max_ttl]``. When served, every TTL is reduced by
 the time the entry has spent in the cache, so downstream caches never
 hold data longer than the origin allowed.
 
+Negative answers (NXDOMAIN and NODATA) are cached per RFC 2308 for
+``min(SOA TTL, SOA MINIMUM)``, capped at ``max_negative_ttl``, and only
+when the response carries the SOA that justifies that time; the SOA is
+kept so it can be served again with its decayed TTL.
+
 The additional section is not cached: it is only a hint, and keeping
 it would let one response plant addresses for names nobody asked about.
 """
@@ -18,9 +23,10 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .constants import Flag, Rcode
+from .constants import Flag, Rcode, RRType
 from .message import Message, Question, ResourceRecord
 from .name import Name
+from .rdata import SOA
 
 __all__ = ["Cache", "CachedAnswer"]
 
@@ -45,6 +51,15 @@ class _Entry:
     expires_at: float
 
 
+def _is_negative(question: Question, response: Message) -> bool:
+    """NXDOMAIN, or NODATA: no record of the asked type in the answer."""
+    if response.rcode == Rcode.NXDOMAIN:
+        return True
+    if question.rrtype in (RRType.ANY, RRType.CNAME):
+        return not response.answer
+    return not any(rr.rrtype == question.rrtype for rr in response.answer)
+
+
 class Cache:
     """Question-keyed response cache with TTL decay (module docstring)."""
 
@@ -53,12 +68,14 @@ class Cache:
         *,
         min_ttl: int = 0,
         max_ttl: int = 86400,
+        max_negative_ttl: int = 3600,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not 0 <= min_ttl <= max_ttl:
             raise ValueError("need 0 <= min_ttl <= max_ttl")
         self.min_ttl = min_ttl
         self.max_ttl = max_ttl
+        self.max_negative_ttl = max_negative_ttl
         self._clock = clock
         self._entries: OrderedDict[_Key, _Entry] = OrderedDict()
         self.hits = 0
@@ -96,15 +113,27 @@ class Cache:
 
     def put(self, question: Question, response: Message) -> bool:
         """Cache ``response`` if it is cacheable; report whether it was."""
-        if Flag.TC in response.flags or response.rcode != Rcode.NOERROR:
+        if Flag.TC in response.flags:
             return False
-        if not response.answer:
+        if response.rcode not in (Rcode.NOERROR, Rcode.NXDOMAIN):
             return False
-        ttl = self._clamp(min(rr.ttl for rr in response.answer))
+        ttls = [self._clamp(rr.ttl) for rr in response.answer]
+        authority: list[ResourceRecord] = []
+        if _is_negative(question, response):
+            soa = next(
+                (rr for rr in response.authority if rr.rrtype == RRType.SOA), None
+            )
+            if soa is None:
+                return False  # RFC 2308 section 5: no SOA, no negative caching
+            minimum = soa.rdata.minimum if isinstance(soa.rdata, SOA) else soa.ttl
+            negative_ttl = min(soa.ttl, minimum, self.max_negative_ttl)
+            authority = [soa.with_ttl(negative_ttl)]
+            ttls.append(negative_ttl)
+        ttl = min(ttls)
         if ttl <= 0:
             return False
         answer = [rr.with_ttl(min(self._clamp(rr.ttl), ttl)) for rr in response.answer]
-        self._store(question, response.rcode, answer, [], ttl)
+        self._store(question, response.rcode, answer, authority, ttl)
         return True
 
     def _store(

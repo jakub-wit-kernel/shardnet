@@ -97,6 +97,8 @@ def test_bad_caps() -> None:
     [
         response("www.example.com. 0 IN A 192.0.2.1"),
         response(rcode=Rcode.SERVFAIL),
+        response(rcode=Rcode.NXDOMAIN),  # negative without an SOA
+        response("example.com. 60 IN NS ns.example.com."),  # a referral
         response("www.example.com. 60 IN A 192.0.2.1", rcode=Rcode.REFUSED),
     ],
 )
@@ -128,3 +130,75 @@ def test_clear(clock: Clock) -> None:
     cache.put(question(), response("www.example.com. 60 IN A 192.0.2.1"))
     cache.clear()
     assert cache.get(question()) is None
+
+
+SOA_TEXT = (
+    "example.com. 3600 IN SOA ns1.example.com. host.example.com. 1 2 3 4 {minimum}"
+)
+
+
+def test_nxdomain_is_cached_for_the_soa_minimum(clock: Clock) -> None:
+    cache = Cache(clock=clock)
+    q = question("nope.example.com.")
+    assert cache.put(
+        q, response(SOA_TEXT.format(minimum=300), rcode=Rcode.NXDOMAIN, q=q)
+    )
+    clock.now += 100
+    hit = cache.get(q)
+    assert hit is not None
+    assert hit.rcode == Rcode.NXDOMAIN
+    assert hit.answer == []
+    assert [(rr.rrtype, rr.ttl) for rr in hit.authority] == [(RRType.SOA, 200)]
+    clock.now += 200
+    assert cache.get(q) is None
+
+
+def test_negative_ttl_uses_the_smaller_of_soa_ttl_and_minimum(clock: Clock) -> None:
+    cache = Cache(clock=clock)
+    soa = "example.com. 30 IN SOA ns1.example.com. host.example.com. 1 2 3 4 900"
+    cache.put(question(), response(soa, rcode=Rcode.NXDOMAIN))
+    hit = cache.get(question())
+    assert hit is not None
+    assert hit.authority[0].ttl == 30
+
+
+def test_negative_ttl_cap(clock: Clock) -> None:
+    cache = Cache(max_negative_ttl=10, clock=clock)
+    cache.put(question(), response(SOA_TEXT.format(minimum=300), rcode=Rcode.NXDOMAIN))
+    clock.now += 10
+    assert cache.get(question()) is None
+
+
+def test_nodata_is_cached(clock: Clock) -> None:
+    cache = Cache(clock=clock)
+    q = question(rrtype=RRType.AAAA)
+    assert cache.put(q, response(SOA_TEXT.format(minimum=60), q=q))
+    hit = cache.get(q)
+    assert hit is not None
+    assert (hit.rcode, hit.answer) == (Rcode.NOERROR, [])
+    assert hit.authority[0].ttl == 60
+
+
+def test_cname_to_nodata_keeps_the_chain(clock: Clock) -> None:
+    cache = Cache(clock=clock)
+    q = question(rrtype=RRType.AAAA)
+    msg = response(
+        "www.example.com. 600 IN CNAME web.example.com.",
+        SOA_TEXT.format(minimum=60),
+        q=q,
+    )
+    assert cache.put(q, msg)
+    hit = cache.get(q)
+    assert hit is not None
+    assert [(rr.rrtype, rr.ttl) for rr in hit.answer] == [(RRType.CNAME, 60)]
+    clock.now += 60
+    assert cache.get(q) is None
+
+
+def test_cname_answers_for_cname_queries_are_positive(clock: Clock) -> None:
+    cache = Cache(clock=clock)
+    q = question(rrtype=RRType.CNAME)
+    assert cache.put(q, response("www.example.com. 60 IN CNAME web.example.com.", q=q))
+    hit = cache.get(q)
+    assert hit is not None
+    assert hit.authority == []
