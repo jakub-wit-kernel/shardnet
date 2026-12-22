@@ -13,10 +13,11 @@ deflate stream.
 
 from __future__ import annotations
 
+import sys
 import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Iterable
 
-from .headers import parse_list
+from .headers import Headers, parse_list
 from .message import Handler, Request, Response
 from .middleware import Middleware, add_vary
 
@@ -138,6 +139,14 @@ def _compressible(content_type: str | None, types: tuple[str, ...]) -> bool:
     )
 
 
+def _known_length(headers: Headers) -> int:
+    """A streamed body's declared Content-Length, or a huge number if unknown."""
+    value = headers.get("content-length")
+    if value is not None and value.isdigit():
+        return int(value)
+    return sys.maxsize
+
+
 async def _compress_stream(
     stream: AsyncIterable[bytes], coding: str, level: int
 ) -> AsyncIterator[bytes]:
@@ -188,6 +197,8 @@ def compression(
             compressor = new_compressor(coding, level)
             response.body = compressor.compress(response.body) + compressor.flush()
         else:
+            if _known_length(headers) < min_size:
+                return response
             response.stream = _compress_stream(response.stream, coding, level)
             headers.remove("Content-Length")
         headers.set("Content-Encoding", coding)

@@ -64,6 +64,21 @@ async def test_deflate_is_zlib_format() -> None:
     assert zlib.decompress(out.body).startswith(b'{"k"')
 
 
+async def test_small_stream_of_known_length_is_left_alone() -> None:
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"tiny"
+
+    response = Response.streaming(
+        gen(), content_type="text/plain", headers=[("Content-Length", "4")]
+    )
+    out = await app_returning(response)(req(headers=[("Accept-Encoding", "gzip")]))
+    assert "content-encoding" not in out.headers
+    assert out.headers["content-length"] == "4"
+    assert out.headers["vary"] == "Accept-Encoding"
+    assert out.stream is not None
+    assert [chunk async for chunk in out.stream] == [b"tiny"]
+
+
 async def test_streamed_body_is_compressed_incrementally() -> None:
     async def gen() -> AsyncIterator[bytes]:
         for _ in range(5):
