@@ -50,6 +50,7 @@ class Connection(asyncio.BufferedProtocol):
     __slots__ = (
         "_in",
         "_queued",
+        "_read_paused",
         "_shard",
         "_state",
         "_transport",
@@ -64,6 +65,7 @@ class Connection(asyncio.BufferedProtocol):
         self._state = State.OPEN
         self._in: bytearray | None = None
         self._queued = 0
+        self._read_paused = False
         self.id = 0
         """Unique per server: the worker index in the top 16 bits."""
         self.peer: PeerAddress | None = None
@@ -95,6 +97,11 @@ class Connection(asyncio.BufferedProtocol):
         if self._transport is None or self._state is State.DEAD:
             return 0
         return self._transport.get_write_buffer_size()
+
+    @property
+    def read_paused(self) -> bool:
+        """Whether backpressure has stopped reading from the peer."""
+        return self._read_paused
 
     @property
     def bytes_queued(self) -> int:
@@ -154,6 +161,10 @@ class Connection(asyncio.BufferedProtocol):
             raise TypeError("Connection needs a stream transport")
         shard = self._shard
         self._transport = transport
+        # Backpressure with hysteresis, as in the C engine: stop reading
+        # once more than max_pending_out is queued, resume at half.
+        limit = shard.config.max_pending_out
+        transport.set_write_buffer_limits(high=limit, low=limit // 2)
         self.id = shard.next_id()
         self.peer = transport.get_extra_info("peername")
         shard.register(self)
@@ -214,6 +225,21 @@ class Connection(asyncio.BufferedProtocol):
                 "conn %x: %d unconsumed input bytes, closing", self.id, len(self._in)
             )
             self._destroy("input limit")
+
+    def pause_writing(self) -> None:
+        if self._read_paused:
+            return
+        self._read_paused = True
+        self._shard.stats.read_pauses += 1
+        if self._state is State.OPEN and self._transport is not None:
+            self._transport.pause_reading()
+
+    def resume_writing(self) -> None:
+        if not self._read_paused:
+            return
+        self._read_paused = False
+        if self._state is State.OPEN and self._transport is not None:
+            self._transport.resume_reading()
 
     def connection_lost(self, exc: Exception | None) -> None:
         if exc is not None:
