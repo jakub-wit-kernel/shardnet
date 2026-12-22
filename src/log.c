@@ -60,6 +60,9 @@ void sn_log_write(enum sn_log_level level, const char *fmt, ...)
 	va_list ap;
 	int n;
 
+	/* The level is public API input: keep the table lookup in bounds. */
+	if ((unsigned)level > SN_LOG_DEBUG)
+		level = SN_LOG_DEBUG;
 	clock_gettime(CLOCK_REALTIME, &ts);
 	gmtime_r(&ts.tv_sec, &tm);
 	n = snprintf(line, sizeof(line),
@@ -68,8 +71,11 @@ void sn_log_write(enum sn_log_level level, const char *fmt, ...)
 		     tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000,
 		     names[level], thread_tag);
 	va_start(ap, fmt);
-	n += vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
+	int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
+
 	va_end(ap);
+	if (m > 0)
+		n += m;	/* an encoding error (m < 0) leaves just the prefix */
 	if (n > (int)sizeof(line) - 2)
 		n = (int)sizeof(line) - 2;
 	line[n++] = '\n';
