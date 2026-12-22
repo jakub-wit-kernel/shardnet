@@ -83,6 +83,10 @@ async def test_metrics_endpoint_reflects_live_counters() -> None:
         assert sum(int(n) for _, n in received) == 10
         assert "shardnet_connection_duration_seconds_bucket" in response
         assert "shardnet_worker_up" not in response
+        reader, writer = await connect(svc.metrics_port)
+        writer.write(b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert (await read_until_eof(reader)).endswith(b"\r\n\r\nok\n")
+        writer.close()
     finally:
         await svc.stop()
     assert svc.metrics_port == -1
@@ -101,3 +105,12 @@ async def test_metrics_bind_failure_stops_the_runtime() -> None:
             await connect(port)
     finally:
         taken.close()
+
+
+async def test_health_follows_the_service_lifecycle() -> None:
+    svc = make()
+    assert not svc.healthy()
+    await svc.start()
+    assert svc.healthy()
+    await svc.stop()
+    assert not svc.healthy()

@@ -2,7 +2,9 @@
 """A minimal ``/metrics`` HTTP endpoint for Prometheus scrapers.
 
 This deliberately speaks just enough HTTP/1.x for a scraper: one
-``GET`` or ``HEAD`` per connection, answered and closed. It is written
+``GET`` or ``HEAD`` per connection, answered and closed. Besides the
+metrics it can answer a health check (``/healthz``: 200 or 503) for load
+balancers and orchestrators. It is written
 directly on asyncio streams so the runtime does not depend on a full
 HTTP stack. Everything a client controls is bounded: the request head
 size, the time allowed to send it, and the number of concurrent
@@ -44,6 +46,7 @@ class MetricsServer:
 
     ``refresh`` runs before each scrape is rendered, for collectors whose
     data must be fetched first (stats from worker processes, say).
+    ``health``, if given, is served at ``health_path``.
     """
 
     def __init__(
@@ -54,6 +57,8 @@ class MetricsServer:
         *,
         path: str = "/metrics",
         refresh: Callable[[], Awaitable[None]] | None = None,
+        health: Callable[[], bool] | None = None,
+        health_path: str = "/healthz",
         read_timeout: float = 5.0,
         max_request: int = 8192,
         max_clients: int = 64,
@@ -63,6 +68,8 @@ class MetricsServer:
         self.path = path
         self._want_port = port
         self._refresh = refresh
+        self._health = health
+        self.health_path = health_path
         self._read_timeout = read_timeout
         self._max_request = max_request
         self._max_clients = max_clients
@@ -153,11 +160,19 @@ class MetricsServer:
             return False
         except asyncio.IncompleteReadError:
             return True
-        status, method = self._route(head)
+        status, method, target = self._route(head)
         if status != 200:
             body = f"{_REASONS[status].lower()}\n".encode()
             await self._respond(writer, status, body)
             return False
+        head_only = method == "HEAD"
+        if target == self.health_path:
+            healthy = self._check_health()
+            body = b"ok\n" if healthy else b"unhealthy\n"
+            await self._respond(
+                writer, 200 if healthy else 503, body, head_only=head_only
+            )
+            return True
         try:
             if self._refresh is not None:
                 await self._refresh()
@@ -167,25 +182,34 @@ class MetricsServer:
             await self._respond(writer, 500, b"metrics unavailable\n")
             return True
         await self._respond(
-            writer, 200, body, content_type=CONTENT_TYPE, head_only=method == "HEAD"
+            writer, 200, body, content_type=CONTENT_TYPE, head_only=head_only
         )
         return True
 
-    def _route(self, head: bytes) -> tuple[int, str]:
-        """Status for the request in ``head``, and its method."""
+    def _check_health(self) -> bool:
+        try:
+            return self._health is not None and bool(self._health())
+        except Exception:
+            log.exception("health check failed")
+            return False
+
+    def _route(self, head: bytes) -> tuple[int, str, str]:
+        """Status for the request in ``head``, its method and its path."""
         try:
             request_line = head.split(b"\r\n", 1)[0].decode("ascii")
         except UnicodeDecodeError:
-            return 400, ""
+            return 400, "", ""
         parts = request_line.split(" ")
         if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
-            return 400, ""
+            return 400, "", ""
         method, target, _ = parts
         if method not in ("GET", "HEAD"):
-            return 405, method
-        if target.split("?", 1)[0] != self.path:
-            return 404, method
-        return 200, method
+            return 405, method, ""
+        path = target.split("?", 1)[0]
+        known = (self.path, self.health_path) if self._health else (self.path,)
+        if path not in known:
+            return 404, method, path
+        return 200, method, path
 
     async def _respond(
         self,

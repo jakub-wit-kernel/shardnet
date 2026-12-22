@@ -7,7 +7,8 @@
 ``snserver`` does around ``sn_server``: a stats line logged every
 ``stats_interval`` seconds and once more after the drain. It can also
 serve ``/metrics`` with the runtime's counters, connection lifetimes
-and, under a supervisor, worker health.
+and, under a supervisor, worker health, plus ``/healthz``, which fails
+while any worker process is down.
 """
 
 from __future__ import annotations
@@ -69,6 +70,7 @@ class RuntimeService:
         self._namespace = namespace
         self._metrics: MetricsServer | None = None
         self._logger: asyncio.Task[None] | None = None
+        self._serving = False
 
     @property
     def tcp_port(self) -> int:
@@ -86,6 +88,15 @@ class RuntimeService:
     def metrics_port(self) -> int:
         return -1 if self._metrics is None else self._metrics.port
 
+    def healthy(self) -> bool:
+        """Serving, and under a supervisor every worker process is up."""
+        if not self._serving:
+            return False
+        runtime = self.runtime
+        if isinstance(runtime, Supervisor):
+            return all(w.pid is not None for w in runtime.workers())
+        return True
+
     async def stats(self) -> Stats:
         """Counters summed over every worker."""
         return aggregate(r.stats for r in await self.runtime.collect_reports())
@@ -100,8 +111,10 @@ class RuntimeService:
             raise
         if self._stats_interval > 0:
             self._logger = asyncio.ensure_future(self._log_periodically())
+        self._serving = True
 
     async def stop(self, drain: float = 0.0) -> None:
+        self._serving = False
         if self._logger is not None:
             self._logger.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -121,7 +134,11 @@ class RuntimeService:
         )
         exporter.install(self.registry)
         self._metrics = MetricsServer(
-            self.registry, self._metrics_host, port, refresh=exporter.refresh
+            self.registry,
+            self._metrics_host,
+            port,
+            refresh=exporter.refresh,
+            health=self.healthy,
         )
         await self._metrics.start()
         if isinstance(runtime, Supervisor):

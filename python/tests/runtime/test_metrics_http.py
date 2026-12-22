@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from collections.abc import AsyncIterator
 
 import pytest
@@ -159,3 +160,40 @@ async def test_stop_cancels_slow_clients(registry: Registry) -> None:
     assert await read_until_eof(reader) == b""
     assert srv.port == -1
     writer.close()
+
+
+async def test_health_endpoint(registry: Registry) -> None:
+    healthy = True
+    srv = MetricsServer(registry, HOST, 0, health=lambda: healthy)
+    await srv.start()
+    try:
+        status, _, body = await request(srv.port, b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert (status, body) == (200, b"ok\n")
+        healthy = False
+        status, _, body = await request(srv.port, b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert (status, body) == (503, b"unhealthy\n")
+        status, _, body = await request(srv.port, b"HEAD /healthz HTTP/1.1\r\n\r\n")
+        assert (status, body) == (503, b"")
+    finally:
+        await srv.stop()
+
+
+async def test_health_check_that_raises_is_unhealthy(
+    registry: Registry, log_stream: io.StringIO
+) -> None:
+    def broken() -> bool:
+        raise RuntimeError("cannot tell")
+
+    srv = MetricsServer(registry, HOST, 0, health=broken)
+    await srv.start()
+    try:
+        status, _, _ = await request(srv.port, b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert status == 503
+        assert "cannot tell" in log_stream.getvalue()
+    finally:
+        await srv.stop()
+
+
+async def test_no_health_endpoint_unless_asked(server: MetricsServer) -> None:
+    status, _, _ = await request(server.port, b"GET /healthz HTTP/1.1\r\n\r\n")
+    assert status == 404

@@ -130,6 +130,10 @@ async def test_metrics_endpoint_reports_every_worker() -> None:
         assert 'shardnet_worker_up{worker="1"} 1' in body
         sent = re.findall(r'shardnet_sent_bytes_total\{worker="\d"\} (\d+)', body)
         assert sum(map(int, sent)) == 7
+        reader, writer = await connect(int(found[1]))
+        writer.write(b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert (await read_until_eof(reader)).startswith(b"HTTP/1.1 200 OK")
+        writer.close()
         proc.signal(signal.SIGTERM)
         assert await proc.wait() == 0
 
