@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``shardnet dns``: run a DNS server or query one.
+
+``shardnet dns query`` takes dig's argument style, so muscle memory
+works::
+
+    shardnet dns query www.example.com AAAA @127.0.0.1:5353 +short
+
+Exit status follows dig: 0 when a response arrived (whatever its
+rcode), 9 when no server answered, 2 for usage errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ipaddress
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from shardnet.common.netutil import parse_address
+
+from .client import StubResolver
+from .constants import type_from_text
+from .dig import format_message, format_short
+from .errors import TextError
+from .name import Name
+from .transport import QueryError, Server
+
+__all__ = ["main"]
+
+EXIT_NO_REPLY = 9
+
+
+@dataclass
+class QueryArgs:
+    name: Name
+    rrtype: int
+    server: Server
+    tcp: bool = False
+    short: bool = False
+    edns: bool = True
+    time_limit: float = 2.0
+    tries: int = 2
+
+
+def _server(text: str) -> Server:
+    address = parse_address(text, default_port=53)
+    try:
+        ipaddress.ip_address(address.host)
+    except ValueError:
+        raise ValueError(
+            f"server must be an IP address, got {address.host!r}"
+        ) from None
+    return Server(address.host, address.port)
+
+
+def parse_query_words(words: Sequence[str]) -> QueryArgs:
+    """Interpret dig-style words: NAME [TYPE] @SERVER[:PORT] [+option]."""
+    positional: list[str] = []
+    server: Server | None = None
+    options = {"tcp": False, "short": False, "edns": True}
+    for word in words:
+        if word.startswith("@"):
+            server = _server(word[1:])
+        elif word.startswith("+"):
+            option = word[1:].lower()
+            negate = option.startswith("no")
+            key = option[2:] if negate else option
+            if key not in options:
+                raise ValueError(f"unknown option {word}")
+            options[key] = not negate
+        else:
+            positional.append(word)
+    if not positional or len(positional) > 2:
+        raise ValueError("expected NAME and an optional TYPE")
+    if server is None:
+        raise ValueError("a server is required: @ADDRESS[:PORT]")
+    try:
+        name = Name.from_text(positional[0])
+    except TextError as e:
+        raise ValueError(str(e)) from None
+    rrtype = type_from_text(positional[1]) if len(positional) == 2 else 1
+    return QueryArgs(name, rrtype, server, **options)
+
+
+async def _query(args: QueryArgs) -> int:
+    resolver = StubResolver(
+        [args.server],
+        timeout=args.time_limit,
+        attempts=args.tries,
+        tcp=args.tcp,
+        edns_payload=1232 if args.edns else None,
+    )
+    started = time.monotonic()
+    try:
+        response = await resolver.query(args.name, args.rrtype)
+    except QueryError as e:
+        print(f";; no reply: {e}", file=sys.stderr)
+        return EXIT_NO_REPLY
+    if args.short:
+        text = format_short(response)
+        if text:
+            print(text)
+        return 0
+    elapsed = int((time.monotonic() - started) * 1000)
+    print(format_message(response))
+    print()
+    print(f";; Query time: {elapsed} msec")
+    transport = "tcp" if args.tcp else "udp"
+    print(f";; SERVER: {args.server.host}#{args.server.port}({transport})")
+    return 0
+
+
+def _add_query_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser(
+        "query",
+        help="send one query and print the answer like dig",
+        description="NAME [TYPE] @SERVER[:PORT] [+tcp] [+short] [+noedns]",
+    )
+    p.add_argument("words", nargs="+", metavar="ARG", help="dig-style arguments")
+    p.add_argument("--timeout", type=float, default=2.0, help="seconds per try")
+    p.add_argument("--tries", type=int, default=2, help="tries before giving up")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="shardnet dns", description="Run a DNS server or query one."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    _add_query_parser(sub)
+    return parser
+
+
+def _run_query(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
+    try:
+        args = parse_query_words(ns.words)
+    except ValueError as e:
+        parser.error(str(e))
+    if ns.tries < 1 or ns.timeout <= 0:
+        parser.error("--tries must be >= 1 and --timeout > 0")
+    args.time_limit = ns.timeout
+    args.tries = ns.tries
+    return asyncio.run(_query(args))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    ns = parser.parse_args(argv)
+    return _run_query(parser, ns)
