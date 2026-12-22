@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tomllib
 from pathlib import Path
 
-from shardnet.bench.matrix import run_matrix
+import pytest
+
+from shardnet.bench.matrix import pick_representative, run_matrix
 from shardnet.bench.multiproc import WorkerError
-from shardnet.bench.result import load_runs
+from shardnet.bench.result import RunResult, load_runs
 from shardnet.bench.scenario import Scenario, TargetSpec, parse_scenario
 from shardnet.bench.stats import RecorderSnapshot
 from shardnet.bench.target import Target
 from shardnet.bench.workload import Workload
+from shardnet.common.errors import ConfigError
 
 from .conftest import ECHO_SERVER
 
@@ -143,3 +147,43 @@ def test_scenario_without_a_target() -> None:
     assert report.ok
     assert seen[0].port == 9
     assert "target" not in report.to_markdown().split("\n", 3)[2]
+
+
+def _attempt(rps: int, errors: int = 0) -> RunResult:
+    snap = RecorderSnapshot(elapsed_s=1.0, requests=rps)
+    snap.errors["timeout"] = errors
+    return RunResult(Workload(), snap, name="r")
+
+
+def test_pick_representative_takes_the_median_by_throughput() -> None:
+    a, b, c = _attempt(100), _attempt(300), _attempt(200)
+    assert pick_representative([a, b, c]) is c
+    assert pick_representative([a, b]) is a  # lower middle: no lucky pick
+    assert pick_representative([b]) is b
+
+
+def test_pick_representative_never_hides_errors() -> None:
+    bad = _attempt(250, errors=1)
+    assert pick_representative([_attempt(100), bad, _attempt(200)]) is bad
+
+
+def test_repeated_rows_report_the_median_and_the_spread() -> None:
+    sc = dataclasses.replace(scenario('[[runs]]\nname = "a"\n'), repeat=3)
+    rates = iter([300, 100, 200])
+
+    def runner(w: Workload) -> RecorderSnapshot:
+        return RecorderSnapshot(elapsed_s=1.0, requests=next(rates))
+
+    report = run_matrix(sc, runner=runner)
+    assert report.ok
+    assert [r.stats.requests for r in report.results] == [200]
+    assert report.attempts == {"a": [300.0, 100.0, 200.0]}
+    assert "- a: 100 - 300 (66.7%)" in report.to_markdown()
+    assert json.loads(report.to_json())["attempts"] == {"a": [300.0, 100.0, 200.0]}
+
+
+def test_repeat_is_validated() -> None:
+    for bad in ("0", "101", '"3"', "true"):
+        with pytest.raises(ConfigError, match="repeat"):
+            parse_scenario(tomllib.loads(f"repeat = {bad}\n[defaults]\nport = 1\n"))
+    assert parse_scenario(tomllib.loads("repeat = 5\n")).repeat == 5

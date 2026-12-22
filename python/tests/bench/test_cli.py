@@ -238,6 +238,7 @@ def test_matrix_quiet_prints_nothing_and_fails_on_unclean_exit(
         ("[[runs]]\nconns = 0\n", [], "runs.run1.conns"),
         ("", ["--set", "nope"], "KEY=VALUE"),
         ("", ["--set", "depth=999"], "depth"),
+        ("", ["--repeat", "0"], "--repeat"),
     ],
 )
 def test_matrix_config_errors(

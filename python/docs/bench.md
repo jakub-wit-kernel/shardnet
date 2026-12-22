@@ -149,6 +149,7 @@ automates what `scripts/e2e.sh` and `scripts/bench.sh` do by hand.
 # A bench.sh-style matrix against the C echo server.
 name = "snserver-echo"
 description = "TCP and UDP echo through the C engine, 2 server workers."
+repeat = 3                    # run each row 3 times, report the median
 
 [target]
 command = "build/snserver --host 127.0.0.1 --tcp-port 0 --udp-port 0 --workers 2 --max-conns 20000"
@@ -219,10 +220,16 @@ which keeps names stable between reports so that `compare` can match
 them. All rows are validated when the file is loaded, before the server
 starts.
 
+`repeat = N` (or `--repeat N`) runs every row N times and reports the
+median attempt by throughput, which makes reports much more stable from
+one day to the next; the report lists the spread of the attempts. If any
+attempt had errors, that attempt is reported instead, so a flaky failure
+is never hidden behind a clean median.
+
 ```
 shardnet bench matrix scenario.toml [--output report.md] [--json report.json]
                       [--series-csv series.csv]
-                      [--set KEY=VALUE ...] [--dry-run] [--quiet]
+                      [--set KEY=VALUE ...] [--repeat N] [--dry-run] [--quiet]
                       [--no-series] [--chart] [--ascii]
 ```
 

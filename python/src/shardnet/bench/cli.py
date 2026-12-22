@@ -14,6 +14,7 @@ any error occurred, so scripts can rely on the status alone.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -225,6 +226,10 @@ def _overrides(items: Sequence[str]) -> dict[str, str]:
 
 def cmd_matrix(args: argparse.Namespace) -> int:
     scenario = load_scenario(args.scenario)
+    if args.repeat is not None:
+        if not 1 <= args.repeat <= 100:
+            raise ConfigError("--repeat", "must be between 1 and 100")
+        scenario = dataclasses.replace(scenario, repeat=args.repeat)
     if args.set:
         scenario = with_overrides(scenario, _overrides(args.set))
     if args.dry_run:
@@ -295,6 +300,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="KEY=VALUE",
         help="override a setting in every run, e.g. duration=1s (repeatable)",
+    )
+    mx.add_argument(
+        "--repeat", type=int, help="run every row N times and report the median"
     )
     mx.add_argument("--dry-run", action="store_true", help="list the runs and exit")
     mx.add_argument("--quiet", action="store_true", help="no per-run output")

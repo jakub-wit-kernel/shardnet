@@ -30,6 +30,7 @@ def example() -> Scenario:
 def test_example_scenario_parses_as_documented() -> None:
     sc = example()
     assert sc.name == "snserver-echo"
+    assert sc.repeat == 3
     assert sc.target is not None
     assert sc.target.command[0] == "build/snserver"
     assert sc.target.stop_pattern == "stopped"
@@ -53,7 +54,7 @@ def test_example_scenario_against_the_c_server() -> None:
     binary = os.environ["SHARDNET_SNSERVER"]
     target = dataclasses.replace(sc.target, command=(binary, *sc.target.command[1:]))
     quick = {"duration": "200ms", "warmup": "50ms", "conns": 8, "rate": 0}
-    sc = with_overrides(dataclasses.replace(sc, target=target), quick)
+    sc = with_overrides(dataclasses.replace(sc, target=target, repeat=1), quick)
     report = run_matrix(sc)
     assert report.ok, report.to_markdown()
     assert set(report.ports) >= {"tcp", "udp"}

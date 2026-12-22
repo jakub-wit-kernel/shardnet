@@ -32,7 +32,7 @@ from .stats import RecorderSnapshot
 from .target import Target, TargetError
 from .workload import Workload
 
-__all__ = ["MatrixReport", "host_description", "run_matrix"]
+__all__ = ["MatrixReport", "host_description", "pick_representative", "run_matrix"]
 
 log = get_logger("bench")
 
@@ -56,6 +56,8 @@ class MatrixReport:
     target_exit: int | None = None
     target_error: str = ""
     host: str = field(default_factory=host_description)
+    # run name -> requests/s of every attempt, when rows are repeated
+    attempts: dict[str, list[float]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -79,6 +81,8 @@ class MatrixReport:
                 "error": self.target_error,
             },
             "failures": self.failures,
+            "repeat": self.scenario.repeat,
+            "attempts": self.attempts,
             "ok": self.ok,
         }
 
@@ -100,6 +104,20 @@ class MatrixReport:
         lines.append("")
         if self.results:
             lines += [render_markdown(self.results, series=series), ""]
+        if self.attempts:
+            lines += [
+                f"Each row ran {self.scenario.repeat} times; the median by req/s "
+                "is shown. Spread of req/s over the attempts:",
+                "",
+            ]
+            for name, rates in self.attempts.items():
+                spread = (
+                    (max(rates) - min(rates)) / max(rates) * 100 if max(rates) else 0
+                )
+                lines.append(
+                    f"- {name}: {min(rates):,.0f} - {max(rates):,.0f} ({spread:.1f}%)"
+                )
+            lines.append("")
         for name, reason in self.failures.items():
             lines.append(f"- **{name}** did not run: {reason}")
         if self.target_error:
@@ -107,6 +125,21 @@ class MatrixReport:
         elif self.target_command:
             lines.append(f"Target stopped cleanly (exit {self.target_exit}).")
         return "\n".join(lines).rstrip() + "\n"
+
+
+def pick_representative(attempts: list[RunResult]) -> RunResult:
+    """The attempt to report for a repeated row.
+
+    Normally the median by throughput (the lower middle for an even
+    count, so a lucky outlier is never chosen). If any attempt failed,
+    the first failed one is reported instead, so that errors are never
+    hidden behind a clean median.
+    """
+    failed = [a for a in attempts if not a.ok]
+    if failed:
+        return failed[0]
+    ranked = sorted(attempts, key=lambda a: a.metrics()["rps"])
+    return ranked[(len(ranked) - 1) // 2]
 
 
 def run_matrix(
@@ -140,12 +173,16 @@ def run_matrix(
                 continue
             try:
                 workload = spec.workload(report.ports)
-                log.info("running %s: %s", spec.name, workload.label())
-                stats = runner(workload)
+                attempts = []
+                for i in range(scenario.repeat):
+                    log.info("running %s (%d): %s", spec.name, i + 1, workload.label())
+                    attempts.append(RunResult(workload, runner(workload), spec.name))
             except (ConfigError, WorkerError, OSError) as e:
                 report.failures[spec.name] = str(e)
                 continue
-            result = RunResult(workload, stats, name=spec.name)
+            result = pick_representative(attempts)
+            if len(attempts) > 1:
+                report.attempts[spec.name] = [a.metrics()["rps"] for a in attempts]
             report.results.append(result)
             if on_result is not None:
                 on_result(result)

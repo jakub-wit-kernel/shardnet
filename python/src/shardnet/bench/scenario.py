@@ -16,6 +16,10 @@ runs, a port named after the protocol if the target reports one, then
 ``tcp``, then ``port``. That fits ``snserver``'s
 ``listening tcp=... udp=...`` line with no configuration at all.
 
+``repeat = N`` runs every row N times and reports the median run by
+throughput, which makes comparisons between reports far less noisy;
+the spread of all attempts is kept in the report.
+
 Every run is validated when the file is loaded, before any server is
 started, so a typo fails fast instead of after minutes of benchmarking.
 """
@@ -46,7 +50,8 @@ __all__ = [
 ]
 
 _PORT_REF = re.compile(r"^\{(\w+)\}$")
-_TOP_KEYS = {"name", "description", "target", "defaults", "runs", "matrix"}
+_TOP_KEYS = {"name", "description", "target", "defaults", "runs", "matrix", "repeat"}
+MAX_REPEAT = 100
 MAX_RUNS = 10_000
 
 
@@ -137,6 +142,7 @@ class Scenario:
     target: TargetSpec | None
     runs: tuple[RunSpec, ...]
     base_dir: Path = Path()
+    repeat: int = 1  # runs per row; the median by throughput is reported
 
 
 def _target(data: Any) -> TargetSpec:
@@ -216,12 +222,18 @@ def parse_scenario(data: Mapping[str, Any], base_dir: Path = Path()) -> Scenario
         run.workload()  # validate now
     if target is None and any(r.port_ref() for r in runs):
         raise ConfigError("runs", "port references like '{tcp}' need a [target]")
+    repeat = data.get("repeat", 1)
+    if isinstance(repeat, bool) or not isinstance(repeat, int):
+        raise ConfigError("repeat", "expected an integer")
+    if not 1 <= repeat <= MAX_REPEAT:
+        raise ConfigError("repeat", f"must be between 1 and {MAX_REPEAT}")
     return Scenario(
         name=str(data.get("name", "")),
         description=str(data.get("description", "")),
         target=target,
         runs=tuple(runs),
         base_dir=base_dir,
+        repeat=repeat,
     )
 
 
