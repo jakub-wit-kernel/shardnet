@@ -20,7 +20,13 @@ from .headers import parse_list
 from .message import Handler, Request, Response
 from .middleware import Middleware, add_vary
 
-__all__ = ["SUPPORTED", "compression", "negotiate", "new_compressor"]
+__all__ = [
+    "SUPPORTED",
+    "ContentDecoder",
+    "compression",
+    "negotiate",
+    "new_compressor",
+]
 
 SUPPORTED = ("gzip", "deflate")
 _WBITS = {"gzip": 31, "deflate": 15}
@@ -77,6 +83,49 @@ def negotiate(
 def new_compressor(coding: str, level: int = 6) -> zlib._Compress:
     """A zlib compressor producing ``coding`` ("gzip" or "deflate")."""
     return zlib.compressobj(level, zlib.DEFLATED, _WBITS[coding])
+
+
+class ContentDecoder:
+    """Incremental gzip/deflate decoding with a bound on the output.
+
+    The bound defends against decompression bombs: a few kilobytes of
+    input can expand to gigabytes, so output is produced at most
+    ``max_output`` bytes in total and exceeding it raises ValueError.
+    """
+
+    def __init__(self, coding: str, max_output: int) -> None:
+        if coding not in _WBITS:
+            raise ValueError(f"unsupported content coding {coding!r}")
+        # deflate in the wild is sometimes raw; wbits 47 would autodetect
+        # gzip/zlib only, so zlib format is required, as RFC 9110 says.
+        self._decoder = zlib.decompressobj(_WBITS[coding])
+        self._remaining = max_output
+
+    def decode(self, data: bytes) -> bytes:
+        try:
+            out = self._decoder.decompress(data, self._remaining + 1)
+        except zlib.error as e:
+            raise ValueError(f"corrupt compressed body: {e}") from None
+        self._take(len(out))
+        if self._decoder.unconsumed_tail:
+            # More output is pending than the bound allows.
+            raise ValueError("decompressed body exceeds its limit")
+        return out
+
+    def flush(self) -> bytes:
+        try:
+            out = self._decoder.flush()
+        except zlib.error as e:
+            raise ValueError(f"corrupt compressed body: {e}") from None
+        self._take(len(out))
+        if not self._decoder.eof:
+            raise ValueError("compressed body is truncated")
+        return out
+
+    def _take(self, size: int) -> None:
+        self._remaining -= size
+        if self._remaining < 0:
+            raise ValueError("decompressed body exceeds its limit")
 
 
 def _compressible(content_type: str | None, types: tuple[str, ...]) -> bool:

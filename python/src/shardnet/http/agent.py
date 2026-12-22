@@ -38,6 +38,7 @@ from urllib.parse import urlencode, urlsplit
 
 from shardnet.common.log import get_logger
 
+from .compress import ContentDecoder
 from .errors import HttpError, ParseError
 from .flow import ByteStream, WriteFlow
 from .headers import HeaderInput, Headers
@@ -93,6 +94,8 @@ class ClientConfig:
     max_per_origin: int = 10
     """Concurrent connections per origin; more requests wait their turn."""
     max_idle_per_origin: int = 10
+    decompress: bool = True
+    """Ask for gzip/deflate and decode bodies transparently."""
     idle_timeout: float = 30.0
     """Seconds a parked keep-alive connection may be reused."""
 
@@ -351,10 +354,29 @@ class ClientResponse:
             self.close()
         return chunk
 
-    async def iter_bytes(self) -> AsyncIterator[bytes]:
-        """The body as it arrives, chunk by chunk."""
+    async def iter_raw(self) -> AsyncIterator[bytes]:
+        """The body as it arrives, still content-encoded."""
         while chunk := await self._next_chunk():
             yield chunk
+
+    async def iter_bytes(self) -> AsyncIterator[bytes]:
+        """The body as it arrives, decoded if the client asked for
+        compression and the server used it."""
+        coding = (self.headers.get("content-encoding") or "").strip().lower()
+        if not self._config.decompress or coding in ("", "identity"):
+            async for chunk in self.iter_raw():
+                yield chunk
+            return
+        try:
+            decoder = ContentDecoder(coding, self._config.max_body)
+            async for chunk in self.iter_raw():
+                if out := decoder.decode(chunk):
+                    yield out
+            if tail := decoder.flush():
+                yield tail
+        except ValueError as e:
+            self.close()
+            raise HttpError(502, str(e)) from None
 
     async def read(self) -> bytes:
         """The whole body, at most ``max_body`` bytes."""
@@ -464,6 +486,8 @@ class HttpClient:
         """Fields added to every request unless the request sets them."""
         if self.config.user_agent:
             self.headers.setdefault("User-Agent", self.config.user_agent)
+        if self.config.decompress:
+            self.headers.setdefault("Accept-Encoding", "gzip, deflate")
         self._closed = False
         self._pools: dict[Origin, _OriginPool] = {}
 
