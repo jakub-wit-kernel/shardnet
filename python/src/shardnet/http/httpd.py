@@ -66,6 +66,11 @@ class ServerConfig:
     """Seconds a request body may stall while the handler waits for it."""
     write_timeout: float = 30.0
     """Seconds a response write may wait for a client that stopped reading."""
+    max_requests: int = 1000
+    """Requests served per connection before it is closed (0: no limit)."""
+    max_pipelined: int = 64 * 1024
+    """Bytes of not-yet-served pipelined requests to buffer before reading
+    from the socket pauses."""
     server_name: str | None = "shardnet"
     """Value of the Server header, or None to omit it."""
 
@@ -120,6 +125,11 @@ class HttpConnection(asyncio.Protocol):
         if not self.closed.done():
             self.closed.set_result(None)
 
+    @property
+    def reading_paused(self) -> bool:
+        """Whether the socket is paused because the server is behind."""
+        return self._reading_paused
+
     def pause_writing(self) -> None:
         self._flow.pause_writing()
 
@@ -132,6 +142,10 @@ class HttpConnection(asyncio.Protocol):
         """Move parsed body events into the active request's stream."""
         body = self._body
         if body is None or body.finished:
+            # Between requests, or a pipelined request behind a running
+            # handler: let the head reader look, but bound what we buffer.
+            if self._parser.buffered > self._config.max_pipelined:
+                self._pause_reading()
             self._wakeup.set()
             return
         try:
@@ -248,7 +262,10 @@ class HttpConnection(asyncio.Protocol):
             head, body, client=self.peer, max_body=self._config.limits.max_body
         )
         response = await self._call_handler(request)
+        limit = self._config.max_requests
         keep_alive = head.keep_alive and self._body_error is None
+        if limit and self.requests >= limit:
+            keep_alive = False
         keep_alive = await self._write_response(request, response, keep_alive)
         self._body = None
         self._cancel_body_timer()

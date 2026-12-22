@@ -9,6 +9,7 @@ import struct
 from collections.abc import AsyncIterator
 
 from shardnet.http.errors import HttpError
+from shardnet.http.httpd import ServerConfig
 from shardnet.http.message import Request, Response
 
 from .helpers import get, open_client, running_server, serve, wait_for
@@ -211,3 +212,46 @@ async def test_half_closed_client_still_gets_its_response() -> None:
         data = await client.read_eof()
         assert data.startswith(b"HTTP/1.1 200 OK\r\n")
         assert data.endswith(b"GET /half 0\n")
+
+
+async def test_max_requests_per_connection() -> None:
+    config = ServerConfig(max_requests=3)
+    async with serve(config=config) as (_server, client):
+        await client.send(get("/1") + get("/2") + get("/3") + get("/4"))
+        responses = [await client.response() for _ in range(3)]
+        assert [r.head.keep_alive for r in responses] == [True, True, False]
+        assert responses[-1].header("connection") == "close"
+        assert await client.read_eof() == b""
+
+
+async def test_unlimited_requests() -> None:
+    config = ServerConfig(max_requests=0)
+    async with serve(config=config) as (_server, client):
+        await client.send(get() * 50)
+        for _ in range(50):
+            assert (await client.response()).head.keep_alive
+
+
+async def test_pipelined_flood_pauses_reading() -> None:
+    release = asyncio.Event()
+    served = 0
+
+    async def handler(request: Request) -> Response:
+        nonlocal served
+        await release.wait()
+        served += 1
+        return Response(b"ok")
+
+    config = ServerConfig(max_pipelined=4096, max_requests=0)
+    async with (
+        running_server(handler, config) as server,
+        open_client(server.port) as client,
+    ):
+        count = 2000
+        sender = asyncio.create_task(client.send(get() * count))
+        await wait_for(lambda: any(c.reading_paused for c in server.connections))
+        release.set()
+        for _ in range(count):
+            assert (await client.response()).body == b"ok"
+        await sender
+        assert served == count
