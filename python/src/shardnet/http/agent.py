@@ -31,7 +31,7 @@ import collections
 import contextlib
 import json
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -51,7 +51,9 @@ from .parser import (
     ResponseHead,
     ResponseParser,
 )
+from .websocket import WebSocket
 from .wire import LAST_CHUNK, encode_chunk, encode_request_head
+from .ws_handshake import check_client_response, client_request_headers
 
 __all__ = [
     "ClientConfig",
@@ -60,6 +62,7 @@ __all__ = [
     "HttpClient",
     "Origin",
     "TooManyRedirectsError",
+    "connect_websocket",
 ]
 
 log = get_logger("http.client")
@@ -134,6 +137,7 @@ class ClientConnection(asyncio.Protocol):
         self._fresh = True
         self.requests = 0
         self.idle_since = 0.0
+        self._upgraded: WebSocket | None = None
         self.closed = asyncio.get_running_loop().create_future()
 
     @classmethod
@@ -164,16 +168,24 @@ class ClientConnection(asyncio.Protocol):
         self._transport = cast(asyncio.Transport, transport)
 
     def data_received(self, data: bytes) -> None:
+        if self._upgraded is not None:
+            self._upgraded.feed_data(data)
+            return
         self._parser.feed(data)
         self._pump()
 
     def eof_received(self) -> bool:
+        if self._upgraded is not None:
+            self._upgraded.feed_eof()
+            return True
         self._parser.feed_eof()
         self._pump()
         return False
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._flow.connection_lost(exc)
+        if self._upgraded is not None:
+            self._upgraded.connection_lost(exc)
         error = ConnectionResetError(f"connection to {self.origin.authority} lost")
         if self._head is not None and not self._head.done():
             self._head.set_exception(error)
@@ -268,6 +280,31 @@ class ClientConnection(asyncio.Protocol):
             self._transport.write(encode_chunk(chunk))
             await self._flow.drain()
         self._transport.write(LAST_CHUNK)
+
+    def switch_to_websocket(
+        self,
+        *,
+        subprotocol: str | None,
+        max_message: int,
+        close_timeout: float,
+    ) -> WebSocket:
+        """Hand the connection to a WebSocket after a 101 response."""
+        if self._transport is None or not self._parser.switched:
+            raise RuntimeError("the server did not switch protocols")
+        ws = WebSocket(
+            self._transport,
+            self._flow,
+            client=True,
+            subprotocol=subprotocol,
+            max_message=max_message,
+            close_timeout=close_timeout,
+        )
+        self._upgraded = ws
+        self._transport.resume_reading()
+        leftover = self._parser.take_buffered()
+        if leftover:
+            ws.feed_data(leftover)
+        return ws
 
     @property
     def reusable(self) -> bool:
@@ -670,6 +707,41 @@ class HttpClient:
     async def __aexit__(self, *exc: object) -> None:
         with contextlib.suppress(Exception):
             await self.close()
+
+
+async def connect_websocket(
+    url: str,
+    *,
+    subprotocols: Sequence[str] = (),
+    origin: str | None = None,
+    headers: HeaderInput = None,
+    config: ClientConfig | None = None,
+    max_message: int = 1 << 20,
+    close_timeout: float = 5.0,
+) -> WebSocket:
+    """Open a WebSocket to a ``ws://`` (or ``http://``) URL.
+
+    The connection is dedicated, never pooled. Raises ``ConnectionError``
+    if the server refuses the upgrade or answers it incorrectly.
+    """
+    config = config or ClientConfig()
+    if url.lower().startswith("ws://"):
+        url = "http://" + url[5:]
+    endpoint, target = split_url(url)
+    key, fields = client_request_headers(subprotocols, origin)
+    for name, value in Headers(headers).items():
+        fields.setdefault(name, value)
+    fields.set("Host", endpoint.authority)
+    connection = await ClientConnection.open(endpoint, config)
+    try:
+        head, _ = await connection.request("GET", target, fields, None)
+        chosen = check_client_response(head.status, head.headers, key, subprotocols)
+        return connection.switch_to_websocket(
+            subprotocol=chosen, max_message=max_message, close_timeout=close_timeout
+        )
+    except BaseException:
+        connection.close()
+        raise
 
 
 def _dumps(data: Any) -> bytes:
