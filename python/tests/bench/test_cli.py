@@ -217,6 +217,8 @@ def test_matrix_dry_run_lists_rows(
     assert lines[0].startswith("x: tcp conns=32")
     assert "port={tcp}" in lines[0]
     assert "port=auto" in lines[1]
+    assert main(["matrix", str(path), "--dry-run", "--only", "^x$"]) == 0
+    assert capsys.readouterr().out.count("\n") == 1
 
 
 def test_matrix_quiet_prints_nothing_and_fails_on_unclean_exit(
@@ -239,6 +241,7 @@ def test_matrix_quiet_prints_nothing_and_fails_on_unclean_exit(
         ("", ["--set", "nope"], "KEY=VALUE"),
         ("", ["--set", "depth=999"], "depth"),
         ("", ["--repeat", "0"], "--repeat"),
+        ("", ["--only", "nomatch"], "no run matches"),
     ],
 )
 def test_matrix_config_errors(

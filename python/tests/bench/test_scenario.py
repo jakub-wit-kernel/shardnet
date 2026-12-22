@@ -11,6 +11,7 @@ from shardnet.bench.scenario import (
     load_scenario,
     parse_scenario,
     pick_port,
+    select_runs,
     with_overrides,
 )
 from shardnet.common.errors import ConfigError
@@ -207,3 +208,13 @@ def test_overrides_are_validated() -> None:
         with_overrides(parse(BASIC), {"conns": "0"})
     with pytest.raises(ConfigError, match="names"):
         with_overrides(parse(BASIC), {"name": "x"})
+
+
+def test_select_runs_by_name() -> None:
+    sc = parse(BASIC)
+    assert [r.name for r in select_runs(sc, "^(single|udp)$").runs] == ["single", "udp"]
+    assert [r.name for r in select_runs(sc, "pipe").runs] == ["pipelined"]
+    with pytest.raises(ConfigError, match="no run matches"):
+        select_runs(sc, "nothing")
+    with pytest.raises(ConfigError, match="regular expression"):
+        select_runs(sc, "(")

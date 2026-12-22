@@ -35,7 +35,7 @@ from .matrix import run_matrix
 from .multiproc import WorkerError, run_processes
 from .render import FORMATS, render, render_series_csv, render_text
 from .result import RunResult, load_runs
-from .scenario import load_scenario, with_overrides
+from .scenario import load_scenario, select_runs, with_overrides
 from .workload import HTTP_METHODS, PROTOCOLS, Workload
 
 __all__ = ["main"]
@@ -226,6 +226,8 @@ def _overrides(items: Sequence[str]) -> dict[str, str]:
 
 def cmd_matrix(args: argparse.Namespace) -> int:
     scenario = load_scenario(args.scenario)
+    if args.only is not None:
+        scenario = select_runs(scenario, args.only)
     if args.repeat is not None:
         if not 1 <= args.repeat <= 100:
             raise ConfigError("--repeat", "must be between 1 and 100")
@@ -303,6 +305,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mx.add_argument(
         "--repeat", type=int, help="run every row N times and report the median"
+    )
+    mx.add_argument(
+        "--only", metavar="REGEX", help="run only the rows whose name matches"
     )
     mx.add_argument("--dry-run", action="store_true", help="list the runs and exit")
     mx.add_argument("--quiet", action="store_true", help="no per-run output")

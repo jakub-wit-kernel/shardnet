@@ -46,6 +46,7 @@ __all__ = [
     "TargetSpec",
     "load_scenario",
     "parse_scenario",
+    "select_runs",
     "with_overrides",
 ]
 
@@ -257,4 +258,17 @@ def with_overrides(scenario: Scenario, overrides: Mapping[str, Any]) -> Scenario
     runs = tuple(RunSpec(r.name, {**r.settings, **overrides}) for r in scenario.runs)
     for run in runs:
         run.workload()
+    return dataclasses.replace(scenario, runs=runs)
+
+
+def select_runs(scenario: Scenario, pattern: str) -> Scenario:
+    """Only the runs whose name matches the regular expression ``pattern``."""
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        raise ConfigError("--only", f"bad regular expression: {e}") from None
+    runs = tuple(r for r in scenario.runs if rx.search(r.name))
+    if not runs:
+        names = ", ".join(r.name for r in scenario.runs[:10])
+        raise ConfigError("--only", f"no run matches {pattern!r} (runs: {names})")
     return dataclasses.replace(scenario, runs=runs)

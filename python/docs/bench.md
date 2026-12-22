@@ -229,7 +229,8 @@ is never hidden behind a clean median.
 ```
 shardnet bench matrix scenario.toml [--output report.md] [--json report.json]
                       [--series-csv series.csv]
-                      [--set KEY=VALUE ...] [--repeat N] [--dry-run] [--quiet]
+                      [--set KEY=VALUE ...] [--repeat N] [--only REGEX]
+                      [--dry-run] [--quiet]
                       [--no-series] [--chart] [--ascii]
 ```
 
@@ -238,7 +239,8 @@ has the host, the target command and ports, the `bench.sh` table, a
 per-second table for each run, and the target's shutdown status. The
 JSON report holds every run in full plus the same metadata. `--set`
 overrides a setting in every row (`--set duration=1s` for a quick CI
-run). The command exits 1 if any row failed to run or had errors, or the
+run), and `--only REGEX` runs just the rows whose name matches, to
+re-check one row of a large matrix. The command exits 1 if any row failed to run or had errors, or the
 target did not start or stop cleanly; the report then says why, with the
 tail of the server's output.
 
