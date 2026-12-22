@@ -34,7 +34,7 @@ from shardnet.common.netutil import bind_tcp
 from . import messages as m
 from .clock import Clock, monotonic_ms, wall_ms
 from .codec import Frame, FrameDecoder, FrameError, encode_frame
-from .config import BrokerConfig
+from .config import FRAME_HEADROOM, BrokerConfig
 from .coordinator import GroupCoordinator
 from .errors import ErrorCode, MQError
 from .handlers import Handlers
@@ -164,6 +164,7 @@ class Broker:
             config.data_dir,
             config.topic_defaults,
             max_partitions=config.max_partitions,
+            max_batch_limit=config.max_frame_bytes - FRAME_HEADROOM,
             clock=wall_clock,
         )
         self.offsets = OffsetStore(

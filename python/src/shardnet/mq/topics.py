@@ -176,7 +176,12 @@ class Topic:
 
 
 class TopicManager:
-    """Creates, opens, lists and deletes topics under ``root/topics``."""
+    """Creates, opens, lists and deletes topics under ``root/topics``.
+
+    ``max_batch_limit`` bounds the ``max_batch_bytes`` a new topic may
+    set: the broker passes its frame limit minus headroom, so any batch
+    a topic accepts can also be fetched in one response frame.
+    """
 
     def __init__(
         self,
@@ -184,11 +189,13 @@ class TopicManager:
         defaults: TopicConfig,
         *,
         max_partitions: int = 1024,
+        max_batch_limit: int | None = None,
         clock: Clock = wall_ms,
     ) -> None:
         self.root = root / "topics"
         self.defaults = defaults
         self.max_partitions = max_partitions
+        self.max_batch_limit = max_batch_limit
         self.clock = clock
         self._topics: dict[str, Topic] = {}
 
@@ -249,9 +256,15 @@ class TopicManager:
             )
         settings = dict(overrides or {})
         try:
-            self.defaults.with_overrides(settings)
+            config = self.defaults.with_overrides(settings)
         except ConfigError as e:
             raise MQError(ErrorCode.INVALID_CONFIG, str(e)) from None
+        limit = self.max_batch_limit
+        if limit is not None and config.max_batch_bytes > limit:
+            raise MQError(
+                ErrorCode.INVALID_CONFIG,
+                f"max_batch_bytes must be at most {limit} (the frame limit)",
+            )
         directory = self.root / name
         directory.mkdir(parents=True, exist_ok=True)
         meta = {

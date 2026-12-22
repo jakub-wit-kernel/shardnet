@@ -19,9 +19,19 @@ from shardnet.common.config import build, duration_field, merge, size_field, to_
 
 from .codec import DEFAULT_MAX_FRAME_BYTES
 
-__all__ = ["BrokerConfig", "FsyncPolicy", "GroupConfig", "TopicConfig"]
+__all__ = [
+    "FRAME_HEADROOM",
+    "BrokerConfig",
+    "FsyncPolicy",
+    "GroupConfig",
+    "TopicConfig",
+]
 
 _DAY = 86400.0
+
+#: Bytes of a frame kept free of record data, for the response fields
+#: around it; a topic's ``max_batch_bytes`` must leave this much room.
+FRAME_HEADROOM = 1024
 
 
 class FsyncPolicy(enum.Enum):
@@ -142,7 +152,7 @@ class BrokerConfig:
             raise ValueError("max_inflight must be at least 1")
         if self.max_frame_bytes < 1024:
             raise ValueError("max_frame_bytes must be at least 1KiB")
-        if self.topic_defaults.max_batch_bytes > self.max_frame_bytes - 1024:
+        if self.topic_defaults.max_batch_bytes > self.max_frame_bytes - FRAME_HEADROOM:
             raise ValueError(
                 "topic_defaults.max_batch_bytes must leave 1KiB of max_frame_bytes"
             )

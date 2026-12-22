@@ -300,3 +300,45 @@ async def test_inflight_limit_applies_backpressure(
     # until the short poll ends; it is then answered while the other waits.
     assert (await conn.receive()).request_id == short
     assert (await conn.receive()).request_id == meta
+
+
+async def test_fetch_fills_but_never_exceeds_the_frame(
+    open_raw: OpenRaw, start_broker: StartBroker
+) -> None:
+    broker = await start_broker(max_frame_bytes="20KiB")
+    conn = await open_raw(broker)
+    resp = await conn.call(
+        m.ApiKey.CREATE_TOPICS,
+        m.CreateTopicsRequest(
+            [
+                m.CreatableTopic(name, 2, [m.ConfigEntry("max_batch_bytes", size)])
+                for name, size in (("big", "19KiB"), ("huge", "20KiB"))
+            ]
+        ),
+    )
+    assert isinstance(resp, m.CreateTopicsResponse)
+    assert [r.error for r in resp.topics] == [0, ErrorCode.INVALID_CONFIG]
+    await produce(conn, "big", 0, batch(b"x" * 19000))
+    for i in range(30):
+        await produce(conn, "big", 1, batch(bytes([i]) * 1000))
+    both = await conn.call(
+        m.ApiKey.FETCH,
+        m.FetchRequest(
+            0,
+            0,
+            1 << 20,
+            [
+                m.FetchTopic(
+                    "big",
+                    [m.FetchPartition(1, 0, 1 << 20), m.FetchPartition(0, 0, 1 << 20)],
+                )
+            ],
+        ),
+        1,
+    )
+    assert isinstance(both, m.FetchResponse)
+    small, large = both.topics[0].partitions
+    assert 15 <= len(values(small.records)) < 30
+    assert large.records == b""
+    alone = await fetch(conn, "big", 0, 0)
+    assert values(alone.records) == [b"x" * 19000]

@@ -205,3 +205,15 @@ async def test_maintain_applies_retention(tmp_path: Path) -> None:
     assert len(part.log.segments) < segments
     assert part.log_start_offset > 0
     await mgr.close()
+
+
+async def test_max_batch_limit(tmp_path: Path) -> None:
+    mgr = TopicManager(tmp_path, DEFAULTS, max_batch_limit=2048)
+    mgr.load()
+    mgr.create("ok", 1, {"max_batch_bytes": "2KiB"})
+    with pytest.raises(MQError) as info:
+        mgr.create("big", 1, {"max_batch_bytes": "3KiB"})
+    assert info.value.code is ErrorCode.INVALID_CONFIG
+    assert "frame limit" in info.value.message
+    assert "big" not in mgr
+    await mgr.close()

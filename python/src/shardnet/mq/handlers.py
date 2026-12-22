@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from shardnet.common.log import get_logger
 
 from . import messages as m
+from .config import FRAME_HEADROOM
 from .errors import ErrorCode, MQError
 from .schema import Struct
 
@@ -226,15 +227,19 @@ class Handlers:
     def _read_fetch(self, req: m.FetchRequest) -> tuple[m.FetchResponse, int, bool]:
         """One pass over the partitions: (response, bytes read, any error).
 
-        The total budget is capped so that a response always fits a frame,
-        leaving room for one oversized first batch, which is returned even
-        if it exceeds the budget so that a consumer can make progress.
+        The first batch is returned whole even if it exceeds the budget, so
+        that a consumer always makes progress; later reads stop at the
+        budget. Either way the data stays within the frame limit minus the
+        headroom, because no topic accepts a batch larger than that, and
+        the headroom covers the per-partition fields of the response.
         """
         cfg = self.broker.config
+        slots = sum(len(t.partitions) for t in req.topics)
         budget = max(
             0,
-            min(req.max_bytes, cfg.max_frame_bytes - cfg.topic_defaults.max_batch_bytes)
-            - 1024,
+            min(req.max_bytes, cfg.max_frame_bytes - FRAME_HEADROOM)
+            - 64 * slots
+            - sum(len(t.name) for t in req.topics),
         )
         total = 0
         failed = False
