@@ -10,7 +10,8 @@ into metric families when the registry is scraped; :meth:`refresh`
 fetches fresh snapshots first and is meant as the metrics endpoint's
 refresh hook. Connection lifetimes are exported as a histogram,
 ``connection_duration_seconds``, built from the workers' log-linear
-histograms.
+histograms. Under a supervisor, each worker slot's restarts and whether
+it is up are exported as well.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import NamedTuple
 
 from .metrics import Histogram, MetricFamily, Registry, Sample
 from .stats import WorkerReport
+from .supervisor import WorkerInfo
 
 __all__ = ["DURATION_BUCKETS", "STATS_METRICS", "RuntimeExporter", "StatsMetric"]
 
@@ -63,15 +65,21 @@ STATS_METRICS = (
 """How each :class:`Stats` field is exported, in ``sn_stats`` order."""
 
 ReportSource = Callable[[], Awaitable[Sequence[WorkerReport]]]
+WorkerSource = Callable[[], Sequence[WorkerInfo]]
 
 
 class RuntimeExporter:
     """Collector for per-worker runtime stats; register with a Registry."""
 
     def __init__(
-        self, source: ReportSource | None = None, *, namespace: str = "shardnet"
+        self,
+        source: ReportSource | None = None,
+        *,
+        workers: WorkerSource | None = None,
+        namespace: str = "shardnet",
     ) -> None:
         self._source = source
+        self._workers = workers
         self._prefix = f"{namespace}_" if namespace else ""
         self._reports: list[WorkerReport] = []
 
@@ -106,4 +114,28 @@ class RuntimeExporter:
         for i, report in enumerate(self._reports):
             durations.labels(i).merge(report.lifetimes)
         families.append(durations.collect())
+        if self._workers is not None:
+            families.extend(self._worker_families(self._workers()))
         return families
+
+    def _worker_families(self, workers: Sequence[WorkerInfo]) -> list[MetricFamily]:
+        restarts = self._prefix + "worker_restarts_total"
+        up = self._prefix + "worker_up"
+        return [
+            MetricFamily(
+                restarts,
+                "counter",
+                "Times a crashed worker process was restarted.",
+                [Sample(restarts, _worker(w), w.restarts) for w in workers],
+            ),
+            MetricFamily(
+                up,
+                "gauge",
+                "1 while the worker process is running, else 0.",
+                [Sample(up, _worker(w), int(w.pid is not None)) for w in workers],
+            ),
+        ]
+
+
+def _worker(info: WorkerInfo) -> tuple[tuple[str, str], ...]:
+    return (("worker", str(info.index)),)

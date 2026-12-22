@@ -10,6 +10,7 @@ from shardnet.runtime.exporter import STATS_METRICS, RuntimeExporter
 from shardnet.runtime.metrics import Registry
 from shardnet.runtime.server import Server
 from shardnet.runtime.stats import Stats, WorkerReport
+from shardnet.runtime.supervisor import WorkerInfo
 
 from .netutil import HOST, echo_once, eventually
 
@@ -114,3 +115,23 @@ def test_connection_durations_are_a_histogram_per_worker() -> None:
         'shardnet_connection_duration_seconds_bucket{worker="1",le="60"} 1\n'
     ) in text
     assert 'shardnet_connection_duration_seconds_count{worker="0"} 2\n' in text
+
+
+def test_supervisor_worker_health() -> None:
+    reg = Registry()
+    infos = [
+        WorkerInfo(0, 1234, 0, given_up=False),
+        WorkerInfo(1, None, 6, given_up=True),
+    ]
+    RuntimeExporter(workers=lambda: infos).install(reg)
+    text = reg.render()
+    assert "# TYPE shardnet_worker_restarts_total counter\n" in text
+    assert 'shardnet_worker_restarts_total{worker="1"} 6\n' in text
+    assert 'shardnet_worker_up{worker="0"} 1\n' in text
+    assert 'shardnet_worker_up{worker="1"} 0\n' in text
+
+
+def test_no_worker_families_without_a_supervisor() -> None:
+    reg = Registry()
+    RuntimeExporter().install(reg)
+    assert "worker_up" not in reg.render()
