@@ -6,6 +6,10 @@ the query name and runs the RFC 1034 section 4.3.2 algorithm against
 it. It is pure computation on :class:`Message` objects; transports,
 size limits and malformed input are the server's business.
 
+CNAMEs are followed within the zone, so one response carries the whole
+chain when this server can supply it (RFC 1034 section 3.6.2). The rcode
+then describes the last name in the chain (RFC 6604).
+
 Negative answers carry the zone's SOA in the authority section with
 TTL ``min(SOA TTL, SOA MINIMUM)``, which is how resolvers learn how long
 they may cache the negative result (RFC 2308 section 3).
@@ -13,15 +17,17 @@ they may cache the negative result (RFC 2308 section 3).
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from .constants import Flag, Rcode, RRType
 from .message import Message, Question, ResourceRecord
 from .name import Name
-from .rdata import SOA
-from .zone import Zone
+from .rdata import CNAME, SOA
+from .zone import RRset, Zone
 
-__all__ = ["Authority"]
+__all__ = ["MAX_CNAME_CHAIN", "Authority"]
+
+MAX_CNAME_CHAIN = 16
 
 
 class Authority:
@@ -65,35 +71,59 @@ class Authority:
             response.rcode = Rcode.REFUSED
             return response
         response.flags |= Flag.AA
-        _Lookup(zone, response).run(question)
+        _Lookup(self, zone, response).run(question)
         return response
 
 
 class _Lookup:
     """One query's walk through a zone, filling in ``response``."""
 
-    def __init__(self, zone: Zone, response: Message) -> None:
+    def __init__(self, authority: Authority, zone: Zone, response: Message) -> None:
+        self.authority = authority
         self.zone = zone
         self.response = response
 
     def run(self, question: Question) -> None:
         qname, qtype = question.name, question.rrtype
-        node = self.zone.node(qname)
-        if node is None:
-            if self.zone.name_exists(qname):
-                self.negative(Rcode.NOERROR)
-            else:
-                self.negative(Rcode.NXDOMAIN)
-            return
+        visited: set[Name] = set()
+        while True:
+            node = self.zone.node(qname)
+            if node is None:
+                exists = self.zone.name_exists(qname)
+                self.negative(Rcode.NOERROR if exists else Rcode.NXDOMAIN)
+                return
+            target = self.answer_node(node, qname, qtype)
+            if target is None:
+                return
+            # Follow the CNAME only while it stays in this zone, and stop at
+            # a loop or an absurdly long chain: the client sees the CNAMEs
+            # gathered so far and can resolve the rest itself.
+            visited.add(qname)
+            if target in visited or len(visited) >= MAX_CNAME_CHAIN:
+                return
+            if self.authority.find_zone(target, self.zone.rrclass) is not self.zone:
+                return
+            qname = target
+
+    def answer_node(
+        self, node: Mapping[int, RRset], owner: Name, qtype: int
+    ) -> Name | None:
+        """Answer from one node; return a CNAME target still to follow."""
         if qtype == RRType.ANY:
             for each in node.values():
-                self.response.answer += each.records()
-            return
+                self.response.answer += each.records(owner)
+            return None
         rrset = node.get(qtype)
-        if rrset is None:
-            self.negative(Rcode.NOERROR)
-            return
-        self.response.answer += rrset.records()
+        if rrset is not None:
+            self.response.answer += rrset.records(owner)
+            return None
+        cname = node.get(RRType.CNAME)
+        if cname is not None:
+            self.response.answer += cname.records(owner)
+            rdata = cname.rdatas[0]
+            return rdata.target if isinstance(rdata, CNAME) else None
+        self.negative(Rcode.NOERROR)
+        return None
 
     def negative(self, rcode: int) -> None:
         """NXDOMAIN or NODATA: the SOA tells resolvers how long to cache."""

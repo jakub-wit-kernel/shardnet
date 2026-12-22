@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from shardnet.dns.authority import Authority
+from shardnet.dns.authority import MAX_CNAME_CHAIN, Authority
 from shardnet.dns.constants import Flag, Rcode, RRClass, RRType
 from shardnet.dns.message import Message, Question
 from shardnet.dns.name import Name
@@ -21,6 +21,14 @@ www     A   192.0.2.1
 www     A   192.0.2.2
 www     TXT "web"
 a.b.c   A   192.0.2.3
+alias   CNAME www
+chain1  CNAME chain2
+chain2  CNAME alias
+dangling CNAME missing
+outside CNAME www.example.org.
+into-sub CNAME www.sub
+loop1   CNAME loop2
+loop2   CNAME loop1
 """
 
 SUB = """\
@@ -133,3 +141,59 @@ def test_replace_swaps_zones_and_rejects_duplicates(authority: Authority) -> Non
     ]
     with pytest.raises(ValueError, match="given twice"):
         authority.replace([make_zone(ZONE), make_zone(ZONE)])
+
+
+def test_cname_chain_is_followed_within_the_zone(authority: Authority) -> None:
+    resp = ask(authority, "chain1.example.com.")
+    assert resp.rcode == Rcode.NOERROR
+    assert Flag.AA in resp.flags
+    assert [(rr.name.to_text(), rr.rrtype) for rr in resp.answer] == [
+        ("chain1.example.com.", RRType.CNAME),
+        ("chain2.example.com.", RRType.CNAME),
+        ("alias.example.com.", RRType.CNAME),
+        ("www.example.com.", RRType.A),
+        ("www.example.com.", RRType.A),
+    ]
+
+
+def test_cname_query_returns_the_cname_itself(authority: Authority) -> None:
+    resp = ask(authority, "alias.example.com.", RRType.CNAME)
+    assert answers(resp) == ["alias.example.com.\t3600\tIN\tCNAME\twww.example.com."]
+
+
+def test_cname_to_missing_name_is_nxdomain_with_the_chain(authority: Authority) -> None:
+    resp = ask(authority, "dangling.example.com.")
+    assert resp.rcode == Rcode.NXDOMAIN
+    assert [rr.rrtype for rr in resp.answer] == [RRType.CNAME]
+    assert [rr.rrtype for rr in resp.authority] == [RRType.SOA]
+
+
+def test_cname_to_missing_type_is_nodata(authority: Authority) -> None:
+    resp = ask(authority, "alias.example.com.", RRType.MX)
+    assert resp.rcode == Rcode.NOERROR
+    assert [rr.rrtype for rr in resp.answer] == [RRType.CNAME]
+    assert [rr.rrtype for rr in resp.authority] == [RRType.SOA]
+
+
+def test_cname_leaving_the_zone_stops(authority: Authority) -> None:
+    for name in ("outside.example.com.", "into-sub.example.com."):
+        resp = ask(authority, name)
+        assert resp.rcode == Rcode.NOERROR
+        assert [rr.rrtype for rr in resp.answer] == [RRType.CNAME], name
+        assert resp.authority == []
+
+
+def test_cname_loop_terminates(authority: Authority) -> None:
+    resp = ask(authority, "loop1.example.com.")
+    assert resp.rcode == Rcode.NOERROR
+    assert [rr.name.to_text() for rr in resp.answer] == [
+        "loop1.example.com.",
+        "loop2.example.com.",
+    ]
+
+
+def test_long_cname_chain_is_capped() -> None:
+    lines = [f"c{i} CNAME c{i + 1}" for i in range(MAX_CNAME_CHAIN + 5)]
+    auth = Authority([make_zone(ZONE + "\n".join(lines) + "\n")])
+    resp = ask(auth, "c0.example.com.")
+    assert len(resp.answer) == MAX_CNAME_CHAIN
