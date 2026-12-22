@@ -10,6 +10,7 @@ still succeeds.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +41,9 @@ class Handlers:
             m.ApiKey.CREATE_TOPICS: self.create_topics,
             m.ApiKey.DELETE_TOPICS: self.delete_topics,
             m.ApiKey.LIST_TOPICS: self.list_topics,
+            m.ApiKey.PRODUCE: self.produce,
+            m.ApiKey.FETCH: self.fetch,
+            m.ApiKey.LIST_OFFSETS: self.list_offsets,
         }
 
     async def api_versions(
@@ -125,3 +129,112 @@ class Handlers:
             ]
             listings.append(m.TopicListing(topic.name, parts, configs))
         return m.ListTopicsResponse(listings)
+
+    async def produce(
+        self, req: m.ProduceRequest, client: ClientInfo, version: int
+    ) -> m.ProduceResponse | None:
+        """Append each partition's batches; acks=0 sends no response.
+
+        ``timeout_ms`` bounds how long the response waits for an append
+        (in practice, for fsync). The append itself is shielded and
+        completes regardless, as a timed-out produce may still succeed.
+        """
+        if req.acks not in (m.ACKS_NONE, m.ACKS_LEADER, m.ACKS_ALL):
+            raise MQError(ErrorCode.INVALID_REQUEST, f"invalid acks {req.acks}")
+        wait = max(req.timeout_ms, 0) / 1000
+        durable = req.acks == m.ACKS_ALL
+        topics = []
+        for item in req.topics:
+            results = [
+                await self._produce_one(
+                    item.name, p.partition, p.records, durable, wait
+                )
+                for p in item.partitions
+            ]
+            topics.append(m.ProduceTopicResult(item.name, results))
+        return None if req.acks == m.ACKS_NONE else m.ProduceResponse(topics)
+
+    async def _produce_one(
+        self, topic: str, index: int, records: bytes, durable: bool, wait: float
+    ) -> m.ProducePartitionResult:
+        try:
+            part = self.broker.topics.partition(topic, index)
+            task = asyncio.ensure_future(part.append(records, durable=durable))
+            result = await asyncio.wait_for(asyncio.shield(task), wait)
+        except MQError as e:
+            return m.ProducePartitionResult(index, int(e.code))
+        except TimeoutError:
+            return m.ProducePartitionResult(index, int(ErrorCode.REQUEST_TIMED_OUT))
+        except OSError as e:
+            log.warning("append to %s/%d failed: %s", topic, index, e)
+            return m.ProducePartitionResult(index, int(ErrorCode.STORAGE_ERROR))
+        return m.ProducePartitionResult(
+            index, 0, result.base_offset, part.log_start_offset
+        )
+
+    async def fetch(
+        self, req: m.FetchRequest, client: ClientInfo, version: int
+    ) -> m.FetchResponse:
+        """Read from every requested partition within the byte budgets."""
+        response, _, _ = self._read_fetch(req)
+        return response
+
+    def _read_fetch(self, req: m.FetchRequest) -> tuple[m.FetchResponse, int, bool]:
+        """One pass over the partitions: (response, bytes read, any error).
+
+        The total budget is capped so that a response always fits a frame,
+        leaving room for one oversized first batch, which is returned even
+        if it exceeds the budget so that a consumer can make progress.
+        """
+        cfg = self.broker.config
+        budget = max(
+            0,
+            min(req.max_bytes, cfg.max_frame_bytes - cfg.topic_defaults.max_batch_bytes)
+            - 1024,
+        )
+        total = 0
+        failed = False
+        topics = []
+        for item in req.topics:
+            results = []
+            for p in item.partitions:
+                hw = start = -1
+                try:
+                    part = self.broker.topics.partition(item.name, p.partition)
+                    hw, start = part.high_watermark, part.log_start_offset
+                    limit = max(0, min(p.max_bytes, budget - total))
+                    data = part.read(p.fetch_offset, limit, min_one=total == 0)
+                except MQError as e:
+                    failed = True
+                    results.append(
+                        m.FetchPartitionResult(p.partition, int(e.code), hw, start)
+                    )
+                    continue
+                total += len(data)
+                results.append(m.FetchPartitionResult(p.partition, 0, hw, start, data))
+            topics.append(m.FetchTopicResult(item.name, results))
+        return m.FetchResponse(topics), total, failed
+
+    async def list_offsets(
+        self, req: m.ListOffsetsRequest, client: ClientInfo, version: int
+    ) -> m.ListOffsetsResponse:
+        topics = []
+        for item in req.topics:
+            results = []
+            for p in item.partitions:
+                try:
+                    part = self.broker.topics.partition(item.name, p.partition)
+                except MQError as e:
+                    results.append(
+                        m.ListOffsetsPartitionResult(p.partition, int(e.code))
+                    )
+                    continue
+                if p.timestamp == m.EARLIEST_TIMESTAMP:
+                    offset = part.log_start_offset
+                elif p.timestamp == m.LATEST_TIMESTAMP:
+                    offset = part.high_watermark
+                else:
+                    offset = part.log.offset_for_timestamp(p.timestamp)
+                results.append(m.ListOffsetsPartitionResult(p.partition, 0, offset))
+            topics.append(m.ListOffsetsTopicResult(item.name, results))
+        return m.ListOffsetsResponse(topics)
