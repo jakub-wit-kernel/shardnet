@@ -170,3 +170,82 @@ def test_trailers_are_bounded() -> None:
 def test_unknown_final_transfer_coding_is_rejected() -> None:
     with pytest.raises(ProtocolError, match="transfer coding"):
         HttpParser().feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")
+
+
+def test_interim_responses_are_skipped() -> None:
+    data = b"HTTP/1.1 100 Continue\r\n\r\n" + response(200, b"ok")
+    assert HttpParser().feed(data) == ["200"]
+
+
+def test_protocol_switch_is_rejected() -> None:
+    with pytest.raises(ProtocolError, match="switched"):
+        HttpParser().feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+
+
+def test_head_responses_have_no_body() -> None:
+    parser = HttpCodec("h", 1, method="HEAD").new_parser()
+    data = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" * 2
+    assert parser.feed(data) == ["200", "200"]
+
+
+@pytest.mark.parametrize("status", [204, 304])
+def test_bodiless_statuses(status: int) -> None:
+    data = f"HTTP/1.1 {status} X\r\nContent-Length: 50\r\n\r\n".encode()
+    assert HttpParser().feed(data + response(200)) == [str(status), "200"]
+
+
+def test_connection_close_is_reported() -> None:
+    parser = HttpParser()
+    assert parser.feed(response(200)) == ["200"]
+    assert not parser.close_after
+    parser.feed(response(200, b"", "Connection: close"))
+    assert parser.close_after
+
+
+@pytest.mark.parametrize(
+    ("version", "header", "closes"),
+    [
+        ("1.0", "", True),
+        ("1.0", "Connection: keep-alive", False),
+        ("1.1", "Connection: Keep-Alive, Upgrade", False),
+        ("1.1", "Connection: upgrade, close", True),
+    ],
+)
+def test_keep_alive_rules(version: str, header: str, closes: bool) -> None:
+    extra = [header] if header else []
+    head = [f"HTTP/{version} 200 OK", "Content-Length: 0", *extra]
+    parser = HttpParser()
+    parser.feed(("\r\n".join(head) + "\r\n\r\n").encode())
+    assert parser.close_after is closes
+
+
+def test_body_delimited_by_close() -> None:
+    parser = HttpParser()
+    assert parser.feed(b"HTTP/1.1 200 OK\r\n\r\nsome body") == []
+    assert parser.close_after
+    assert parser.feed(b" and more") == []
+    assert parser.eof() == ["200"]
+    assert parser.eof() == []
+
+
+def test_eof_mid_response_completes_nothing() -> None:
+    parser = HttpParser()
+    parser.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+    assert parser.eof() == []
+
+
+def test_body_size_limits() -> None:
+    with pytest.raises(ProtocolError, match="larger than 8"):
+        HttpParser(max_body=8).feed(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
+    head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    with pytest.raises(ProtocolError, match="larger than 8"):
+        HttpParser(max_body=8).feed(head + b"5\r\nabcde\r\n5\r\n")
+    parser = HttpParser(max_body=8)
+    parser.feed(b"HTTP/1.1 200 OK\r\n\r\n12345")
+    with pytest.raises(ProtocolError, match="larger than 8"):
+        parser.feed(b"6789")
+
+
+def test_body_limit_is_per_response() -> None:
+    parser = HttpParser(max_body=4)
+    assert parser.feed(response(200, b"abcd") * 3) == ["200"] * 3
