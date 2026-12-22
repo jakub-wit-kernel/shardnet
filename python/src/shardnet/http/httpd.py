@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The asyncio HTTP/1.1 server.
+
+Each accepted socket gets an :class:`HttpConnection`, an asyncio
+``Protocol``. Its callbacks only feed bytes to the sans-IO parser; a
+single task per connection reads request heads, runs the handler and
+writes the response, one request at a time, so pipelined requests are
+answered in order and never run concurrently on one connection.
+
+While a handler runs, ``data_received`` pushes body events from the
+parser straight into the request's :class:`~.flow.ByteStream`, which
+pauses the transport when the handler reads slower than the client
+sends. Responses honour the transport's write backpressure.
+
+Malformed requests are answered with the status their
+:class:`~.errors.ParseError` carries, then the connection is closed:
+after a framing error the next message boundary is unknown.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import socket
+from collections.abc import AsyncIterable
+from dataclasses import dataclass, field
+from typing import cast
+
+from shardnet.common.log import get_logger
+from shardnet.common.netutil import bind_tcp
+
+from .dates import DateCache
+from .errors import HttpError, ParseError
+from .flow import ByteStream, WriteFlow
+from .headers import Headers
+from .message import Handler, Request, Response
+from .parser import (
+    ConnectionClosed,
+    Data,
+    EndOfMessage,
+    Limits,
+    Pending,
+    RequestHead,
+    RequestParser,
+)
+from .wire import LAST_CHUNK, encode_chunk, encode_response_head
+
+__all__ = ["HttpConnection", "HttpServer", "ServerConfig"]
+
+log = get_logger("http")
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """Tunables for :class:`HttpServer`; every limit a client controls."""
+
+    limits: Limits = field(default_factory=Limits)
+    body_buffer: int = 256 * 1024
+    """Request body bytes buffered before reading from the socket pauses."""
+    server_name: str | None = "shardnet"
+    """Value of the Server header, or None to omit it."""
+
+
+class HttpConnection(asyncio.Protocol):
+    """One client connection: parser, flow control and the serving task."""
+
+    def __init__(self, server: HttpServer) -> None:
+        self._server = server
+        self._config = server.config
+        self._parser = RequestParser(self._config.limits)
+        self._flow = WriteFlow()
+        self._wakeup = asyncio.Event()
+        self._transport: asyncio.Transport | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._body: ByteStream | None = None
+        self._body_error: ParseError | None = None
+        self._reading_paused = False
+        self.peer: tuple[str, int] | None = None
+        self.requests = 0
+        self.closed = asyncio.get_running_loop().create_future()
+
+    # -- asyncio.Protocol callbacks ------------------------------------
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self._transport = cast(asyncio.Transport, transport)
+        peer = self._transport.get_extra_info("peername")
+        self.peer = (peer[0], peer[1]) if isinstance(peer, tuple) else None
+        self._server.connections.add(self)
+        self._task = asyncio.get_running_loop().create_task(self._serve())
+
+    def data_received(self, data: bytes) -> None:
+        self._parser.feed(data)
+        self._pump()
+
+    def eof_received(self) -> bool:
+        self._parser.feed_eof()
+        self._pump()
+        # Keep the write side open so a pending response still goes out.
+        return True
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._flow.connection_lost(exc)
+        if self._body is not None:
+            self._body.set_exception(ConnectionResetError("client disconnected"))
+        self._server.connections.discard(self)
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        if not self.closed.done():
+            self.closed.set_result(None)
+
+    def pause_writing(self) -> None:
+        self._flow.pause_writing()
+
+    def resume_writing(self) -> None:
+        self._flow.resume_writing()
+
+    # -- reading ---------------------------------------------------------
+
+    def _pump(self) -> None:
+        """Move parsed body events into the active request's stream."""
+        body = self._body
+        if body is None or body.finished:
+            self._wakeup.set()
+            return
+        try:
+            while True:
+                event = self._parser.next_event()
+                if isinstance(event, Data):
+                    body.feed(event.data)
+                elif isinstance(event, EndOfMessage):
+                    body.feed_eof(event.trailers)
+                    return
+                else:
+                    return
+        except ParseError as e:
+            self._body_error = e
+            body.set_exception(e)
+
+    def _pause_reading(self) -> None:
+        if not self._reading_paused and self._transport is not None:
+            self._reading_paused = True
+            self._transport.pause_reading()
+
+    def _resume_reading(self) -> None:
+        if self._reading_paused and self._transport is not None:
+            self._reading_paused = False
+            self._transport.resume_reading()
+
+    async def _read_head(self) -> RequestHead | None:
+        """The next request head, or None once the client has gone."""
+        while True:
+            event = self._parser.next_event()
+            if isinstance(event, RequestHead):
+                return event
+            if isinstance(event, ConnectionClosed):
+                return None
+            if event is not Pending.NEED_DATA:
+                raise RuntimeError(f"unexpected parser event {event!r}")
+            self._resume_reading()
+            self._wakeup.clear()
+            await self._wakeup.wait()
+
+    # -- serving ---------------------------------------------------------
+
+    async def _serve(self) -> None:
+        try:
+            while True:
+                head = await self._read_head()
+                if head is None or not await self._handle(head):
+                    break
+                self._parser.start_next()
+        except ParseError as e:
+            await self._send_error(e)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        except Exception:
+            log.exception("connection from %s failed", self.peer)
+        finally:
+            self._close()
+
+    async def _handle(self, head: RequestHead) -> bool:
+        """Serve one request; return whether the connection stays open."""
+        self.requests += 1
+        body = ByteStream(
+            high_water=self._config.body_buffer,
+            pause=self._pause_reading,
+            resume=self._resume_reading,
+        )
+        self._body = body
+        self._body_error = None
+        self._pump()
+        request = Request(
+            head, body, client=self.peer, max_body=self._config.limits.max_body
+        )
+        response = await self._call_handler(request)
+        keep_alive = head.keep_alive and self._body_error is None
+        keep_alive = await self._write_response(request, response, keep_alive)
+        self._body = None
+        # A body the handler ignored can be skipped if it fully arrived.
+        return keep_alive and body.finished and self._body_error is None
+
+    async def _call_handler(self, request: Request) -> Response:
+        try:
+            return await self._server.handler(request)
+        except HttpError as e:
+            return Response.from_error(e)
+        except (ConnectionError, asyncio.CancelledError):
+            raise
+        except Exception:
+            log.exception("handler failed for %s %s", request.method, request.target)
+            return Response.from_error(HttpError(500))
+
+    # -- writing ---------------------------------------------------------
+
+    def _write(self, data: bytes) -> None:
+        if self._transport is None or self._flow.closed:
+            raise ConnectionResetError("connection closed")
+        self._transport.write(data)
+
+    def _base_headers(self, response: Response) -> Headers:
+        headers = response.headers.copy()
+        headers.setdefault("Date", self._server.date.now())
+        if self._config.server_name:
+            headers.setdefault("Server", self._config.server_name)
+        headers.remove("Connection")
+        return headers
+
+    async def _write_response(
+        self, request: Request, response: Response, keep_alive: bool
+    ) -> bool:
+        """Send ``response``; return the final keep-alive decision."""
+        status = response.status
+        headers = self._base_headers(response)
+        bodyless_status = status < 200 or status in (204, 304)
+        send_body = not bodyless_status and request.method != "HEAD"
+        stream = response.stream
+        length: int | None
+        if stream is None:
+            length = len(response.body)
+        elif "content-length" in headers:
+            length = _declared_length(headers)
+        else:
+            length = None
+        if bodyless_status:
+            headers.remove("Content-Length")
+            headers.remove("Transfer-Encoding")
+        elif length is not None:
+            headers.set("Content-Length", str(length))
+        elif request.version >= (1, 1):
+            headers.set("Transfer-Encoding", "chunked")
+        else:
+            keep_alive = False  # HTTP/1.0 without a length: close delimits it
+        if not keep_alive:
+            headers.set("Connection", "close")
+        elif request.version < (1, 1):
+            headers.set("Connection", "keep-alive")
+        self._write(encode_response_head(status, headers))
+        if stream is None:
+            if send_body and response.body:
+                self._write(response.body)
+        elif send_body:
+            if not await self._write_stream(stream, length, request.version):
+                return False
+        else:
+            await _close_stream(stream)
+        await self._flow.drain()
+        return keep_alive
+
+    async def _write_stream(
+        self, stream: AsyncIterable[bytes], length: int | None, version: tuple[int, int]
+    ) -> bool:
+        """Copy ``stream`` to the socket; False if the body came out wrong."""
+        chunked = length is None and version >= (1, 1)
+        try:
+            await self._copy_stream(stream, length, chunked)
+        except (ConnectionError, asyncio.CancelledError):
+            raise
+        except Exception:
+            # The head is out, so no error page is possible: cut the
+            # connection so the client sees a truncated message, not a
+            # well-formed wrong one.
+            log.exception("response stream failed")
+            self._abort()
+            return False
+        finally:
+            await _close_stream(stream)
+        if chunked:
+            self._write(LAST_CHUNK)
+        return True
+
+    async def _copy_stream(
+        self, stream: AsyncIterable[bytes], length: int | None, chunked: bool
+    ) -> None:
+        sent = 0
+        async for chunk in stream:
+            sent += len(chunk)
+            if length is not None and sent > length:
+                raise ValueError("stream longer than its Content-Length")
+            self._write(encode_chunk(chunk) if chunked else chunk)
+            await self._flow.drain()
+        if length is not None and sent != length:
+            raise ValueError("stream shorter than its Content-Length")
+
+    async def _send_error(self, error: HttpError) -> None:
+        response = Response.from_error(error)
+        headers = self._base_headers(response)
+        headers.set("Content-Length", str(len(response.body)))
+        headers.set("Connection", "close")
+        with contextlib.suppress(ConnectionError):
+            self._write(encode_response_head(error.status, headers) + response.body)
+            await self._flow.drain()
+
+    def _close(self) -> None:
+        if self._transport is not None and not self._transport.is_closing():
+            self._transport.close()
+
+    def _abort(self) -> None:
+        if self._transport is not None:
+            self._transport.abort()
+
+
+def _declared_length(headers: Headers) -> int:
+    value = headers.get("content-length") or ""
+    if not value.isdigit():
+        raise ValueError(f"invalid Content-Length {value!r} on a response")
+    return int(value)
+
+
+async def _close_stream(stream: AsyncIterable[bytes]) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if aclose is not None:
+        with contextlib.suppress(Exception):
+            await aclose()
+
+
+class HttpServer:
+    """An HTTP/1.1 server running ``handler`` for every request.
+
+    Implements the :class:`shardnet.common.lifecycle.Service` protocol.
+    Pass ``sock`` to adopt an already bound socket (SO_REUSEPORT workers).
+    """
+
+    def __init__(
+        self,
+        handler: Handler,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        config: ServerConfig | None = None,
+        sock: socket.socket | None = None,
+    ) -> None:
+        self.handler = handler
+        self.host = host
+        self.config = config or ServerConfig()
+        self.connections: set[HttpConnection] = set()
+        self.date = DateCache()
+        self._port = port
+        self._sock = sock
+        self._server: asyncio.Server | None = None
+
+    @property
+    def port(self) -> int:
+        """The bound port (useful after binding port 0)."""
+        if self._server is None or not self._server.sockets:
+            raise RuntimeError("server is not running")
+        port: int = self._server.sockets[0].getsockname()[1]
+        return port
+
+    async def start(self) -> None:
+        sock = self._sock or bind_tcp(self.host, self._port, reuse_port=False)
+        loop = asyncio.get_running_loop()
+        self._server = await loop.create_server(lambda: HttpConnection(self), sock=sock)
+
+    async def stop(self, drain: float = 5.0) -> None:
+        """Stop accepting and close every connection."""
+        if self._server is None:
+            return
+        self._server.close()
+        for conn in list(self.connections):
+            conn._abort()
+        await self._server.wait_closed()
+        self._server = None
