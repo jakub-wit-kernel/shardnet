@@ -14,7 +14,10 @@ replies still being assembled.
 Backpressure: when the transport's write buffer passes its high-water
 mark (the peer is not reading its replies), the connection stops reading
 requests until the buffer drains, so a client cannot make the server
-buffer unbounded replies. A malformed request gets a ``-ERR Protocol
+buffer unbounded replies. In the other direction, the bytes received
+since the last complete command are capped by
+``client-query-buffer-limit``: a client streaming an endless request is
+disconnected instead of filling memory. A malformed request gets a ``-ERR Protocol
 error`` reply and the connection is closed, as Redis does.
 """
 
@@ -66,6 +69,8 @@ class Connection(asyncio.Protocol):
         self._reading_paused = False
         self._closing = False
         self._preauth = False
+        # Bytes received that are not yet part of an executed command.
+        self._query_bytes = 0
 
     # -- asyncio.Protocol -------------------------------------------------
 
@@ -102,6 +107,16 @@ class Connection(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         if self._closing:
+            return
+        self._query_bytes += len(data)
+        if self._query_bytes > self.engine.config.client_query_buffer_limit:
+            log.warning(
+                "closing client %s: query buffer over %d bytes",
+                self.session.addr if self.session else "?",
+                self.engine.config.client_query_buffer_limit,
+            )
+            self.engine.stats.query_limit_disconnects += 1
+            self.abort()
             return
         self.parser.feed(data)
         self._process()
@@ -142,6 +157,7 @@ class Connection(asyncio.Protocol):
                     break
                 if argv is NEED_MORE:
                     break
+                self._query_bytes = self.parser.buffered
                 reply = self.engine.execute(session, argv)
                 if reply is BLOCKED:
                     break

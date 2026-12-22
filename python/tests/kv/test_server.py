@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import contextlib
+
+from shardnet.kv.config import KVConfig
 from shardnet.kv.resp import ReplyError, SimpleString, encode_command
 
 from .netutil import eventually, raw_client, running_server
@@ -85,3 +88,26 @@ async def test_backpressure_with_unread_replies() -> None:
         for _ in range(1000):
             assert await c.read() == b"v" * 65536
         assert await c.call("PING") == SimpleString(b"PONG")
+
+
+async def test_query_buffer_limit_disconnects_endless_requests() -> None:
+    cfg = KVConfig(port=0, client_query_buffer_limit=1024 * 1024)
+    async with running_server(cfg) as server, raw_client(server) as c:
+        # One bulk string announced at 4 MiB: legal, but more than the
+        # limit allows to sit unexecuted in the buffer.
+        await c.send_raw(b"*2\r\n$4\r\nECHO\r\n$4194304\r\n")
+        chunk = b"x" * 65536
+        with contextlib.suppress(ConnectionError):
+            for _ in range(32):
+                await c.send_raw(chunk)
+        assert await c.closed_by_server()
+        assert server.engine.stats.query_limit_disconnects == 1
+
+
+async def test_query_buffer_limit_counts_only_unexecuted_bytes() -> None:
+    cfg = KVConfig(port=0, client_query_buffer_limit=1024 * 1024)
+    async with running_server(cfg) as server, raw_client(server) as c:
+        value = b"v" * 400_000
+        for _ in range(5):
+            assert await c.call("SET", "k", value) == b"OK"
+        assert server.engine.stats.query_limit_disconnects == 0

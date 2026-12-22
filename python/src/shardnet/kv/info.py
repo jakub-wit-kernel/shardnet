@@ -91,6 +91,7 @@ def _stats(e: Engine) -> Fields:
         ("pubsub_patterns", e.pubsub.numpat()),
         ("total_error_replies", st.errors),
         ("client_output_buffer_limit_disconnections", st.output_limit_disconnects),
+        ("client_query_buffer_limit_disconnections", st.query_limit_disconnects),
     ]
 
 

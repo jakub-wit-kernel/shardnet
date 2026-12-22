@@ -138,6 +138,8 @@ class KVConfig:
     timeout: float = duration_field(0.0)
     # Largest bulk string a client may send.
     proto_max_bulk_len: int = size_field(512 * 1024 * 1024)
+    # Most bytes of not yet executed requests buffered for one client.
+    client_query_buffer_limit: int = size_field(1024 * 1024 * 1024)
     # Per client class: hard limit, soft limit, seconds over the soft limit.
     client_output_buffer_limit: str = "normal 0 0 0 pubsub 32mb 8mb 60"
     # Where snapshot and append-only files live.
@@ -177,6 +179,8 @@ class KVConfig:
             raise ValueError("maxclients must be at least 1")
         if self.proto_max_bulk_len < 1024 * 1024:
             raise ValueError("proto_max_bulk_len must be at least 1MiB")
+        if self.client_query_buffer_limit < 1024 * 1024:
+            raise ValueError("client_query_buffer_limit must be at least 1MiB")
         for name in ("dbfilename", "appendfilename"):
             value = getattr(self, name)
             if not value or "/" in value:

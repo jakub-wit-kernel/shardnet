@@ -59,6 +59,7 @@ class EngineStats:
     connections_received: int = 0
     connections_rejected: int = 0
     output_limit_disconnects: int = 0
+    query_limit_disconnects: int = 0
     commands_processed: int = 0
     errors: int = 0
     per_command: dict[str, CommandStats] = field(default_factory=dict)
