@@ -6,6 +6,10 @@ the query name and runs the RFC 1034 section 4.3.2 algorithm against
 it. It is pure computation on :class:`Message` objects; transports,
 size limits and malformed input are the server's business.
 
+Wildcards follow RFC 4592: a ``*`` label answers for names that do not
+exist, but only directly below the closest existing ancestor, and the
+synthesized records take the query name as owner.
+
 CNAMEs are followed within the zone, so one response carries the whole
 chain when this server can supply it (RFC 1034 section 3.6.2). The rcode
 then describes the last name in the chain (RFC 6604).
@@ -89,9 +93,17 @@ class _Lookup:
         while True:
             node = self.zone.node(qname)
             if node is None:
-                exists = self.zone.name_exists(qname)
-                self.negative(Rcode.NOERROR if exists else Rcode.NXDOMAIN)
-                return
+                if self.zone.name_exists(qname):
+                    self.negative(Rcode.NOERROR)  # empty non-terminal
+                    return
+                wildcard = self.source_of_synthesis(qname)
+                if wildcard is None:
+                    self.negative(Rcode.NXDOMAIN)
+                    return
+                node = self.zone.node(wildcard)
+                if node is None:
+                    self.negative(Rcode.NOERROR)  # the wildcard is itself an ENT
+                    return
             target = self.answer_node(node, qname, qtype)
             if target is None:
                 return
@@ -104,6 +116,20 @@ class _Lookup:
             if self.authority.find_zone(target, self.zone.rrclass) is not self.zone:
                 return
             qname = target
+
+    def source_of_synthesis(self, qname: Name) -> Name | None:
+        """The wildcard that may answer for the missing name ``qname``.
+
+        RFC 4592: find the closest encloser, the longest existing ancestor
+        (empty non-terminals count), and look for ``*`` directly below it.
+        A wildcard further up never applies, so an existing name, even an
+        empty one, shields everything beneath it.
+        """
+        for ancestor in qname.parent().ancestors(self.zone.origin):
+            if self.zone.name_exists(ancestor):
+                wildcard = ancestor.prepend(b"*")
+                return wildcard if self.zone.name_exists(wildcard) else None
+        return None
 
     def answer_node(
         self, node: Mapping[int, RRset], owner: Name, qtype: int

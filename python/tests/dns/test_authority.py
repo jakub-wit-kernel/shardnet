@@ -197,3 +197,85 @@ def test_long_cname_chain_is_capped() -> None:
     auth = Authority([make_zone(ZONE + "\n".join(lines) + "\n")])
     resp = ask(auth, "c0.example.com.")
     assert len(resp.answer) == MAX_CNAME_CHAIN
+
+
+WILD = """\
+$TTL 3600
+@         SOA ns1 hostmaster 1 7200 900 604800 300
+@         NS  ns1
+ns1       A   192.0.2.53
+*         A   192.0.2.200
+*         TXT "wild"
+host      A   192.0.2.1
+sub.empty A   192.0.2.2
+*.cnames  CNAME host
+*.dangle  CNAME nothing.host
+x.*.ent   A   192.0.2.9
+"""
+
+
+@pytest.fixture
+def wild() -> Authority:
+    return Authority([make_zone(WILD)])
+
+
+def test_wildcard_synthesizes_with_the_query_name(wild: Authority) -> None:
+    resp = ask(wild, "anything.example.com.")
+    assert resp.rcode == Rcode.NOERROR
+    assert Flag.AA in resp.flags
+    assert answers(resp) == ["anything.example.com.\t3600\tIN\tA\t192.0.2.200"]
+
+
+def test_wildcard_matches_several_labels_deep(wild: Authority) -> None:
+    resp = ask(wild, "a.b.c.example.com.", RRType.TXT)
+    assert answers(resp) == ['a.b.c.example.com.\t3600\tIN\tTXT\t"wild"']
+
+
+def test_wildcard_nodata_for_a_type_it_lacks(wild: Authority) -> None:
+    resp = ask(wild, "anything.example.com.", RRType.MX)
+    assert resp.rcode == Rcode.NOERROR
+    assert resp.answer == []
+    assert [rr.rrtype for rr in resp.authority] == [RRType.SOA]
+
+
+def test_existing_names_are_not_wildcarded(wild: Authority) -> None:
+    resp = ask(wild, "host.example.com.", RRType.TXT)
+    assert resp.answer == []  # NODATA: host exists, so * does not apply
+    assert resp.rcode == Rcode.NOERROR
+
+
+def test_below_an_existing_name_the_wildcard_does_not_apply(wild: Authority) -> None:
+    # host.example.com. is the closest encloser and has no * below it.
+    assert ask(wild, "x.host.example.com.").rcode == Rcode.NXDOMAIN
+
+
+def test_empty_non_terminal_shields_names_below_it(wild: Authority) -> None:
+    assert ask(wild, "empty.example.com.").rcode == Rcode.NOERROR
+    assert ask(wild, "empty.example.com.").answer == []
+    resp = ask(wild, "other.empty.example.com.")
+    assert resp.rcode == Rcode.NXDOMAIN
+
+
+def test_wildcard_that_is_itself_an_empty_non_terminal(wild: Authority) -> None:
+    resp = ask(wild, "foo.ent.example.com.")
+    assert resp.rcode == Rcode.NOERROR
+    assert resp.answer == []
+
+
+def test_literal_wildcard_query(wild: Authority) -> None:
+    resp = ask(wild, "*.example.com.")
+    assert answers(resp) == ["*.example.com.\t3600\tIN\tA\t192.0.2.200"]
+
+
+def test_wildcard_cname_is_synthesized_and_followed(wild: Authority) -> None:
+    resp = ask(wild, "www.cnames.example.com.")
+    assert [rr.to_text() for rr in resp.answer] == [
+        "www.cnames.example.com.\t3600\tIN\tCNAME\thost.example.com.",
+        "host.example.com.\t3600\tIN\tA\t192.0.2.1",
+    ]
+
+
+def test_wildcard_cname_to_nowhere(wild: Authority) -> None:
+    resp = ask(wild, "x.dangle.example.com.")
+    assert resp.rcode == Rcode.NXDOMAIN
+    assert [rr.name.to_text() for rr in resp.answer] == ["x.dangle.example.com."]
