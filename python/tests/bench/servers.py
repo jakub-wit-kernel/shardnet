@@ -22,6 +22,9 @@ class Server:
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()
+        # Every accepted transport, from connection_made to connection_lost.
+        self._transports: set[asyncio.BaseTransport] = set()
+        self._made = 0  # protocols created, i.e. connections accepted
         self.port = 0
         self.accepted = 0
         self.accept_times: list[float] = []
@@ -44,21 +47,65 @@ class Server:
             writer.transport.abort()
 
     async def __aenter__(self) -> Server:
-        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        loop = asyncio.get_running_loop()
+        self._server = await loop.create_server(self._protocol, "127.0.0.1", 0)
         self.port = self._server.sockets[0].getsockname()[1]
         return self
 
+    def _protocol(self) -> asyncio.StreamReaderProtocol:
+        self._made += 1
+        return _TrackedProtocol(self)
+
     async def __aexit__(self, *exc: object) -> None:
         assert self._server is not None
+        # A client connect cancelled at the end of a run can still be in the
+        # kernel's accept queue. If the listener accepts it in the same loop
+        # turn as close(), asyncio's _accept_connection2 then fails
+        # server._attach() and drops the socket unclosed. So let pending
+        # accepts settle first (the load generator has stopped, nothing new
+        # is coming), and only then close the listener.
+        await self._settle()
         self._server.close()
-        for writer in list(self._writers):
-            writer.transport.abort()
-        for task in list(self._tasks):
-            task.cancel()
-        for task in list(self._tasks):
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        await self._settle()
         await self._server.wait_closed()
+
+    async def _settle(self) -> None:
+        """Abort every connection until a few loop turns pass quietly."""
+        deadline = time.monotonic() + 2.0
+        quiet = 0
+        while quiet < 5 and time.monotonic() < deadline:
+            made = self._made
+            busy = bool(self._transports or self._tasks)
+            for transport in list(self._transports):
+                transport.abort()  # type: ignore[attr-defined]
+            for task in list(self._tasks):
+                task.cancel()
+            for task in list(self._tasks):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                self._tasks.discard(task)
+            await asyncio.sleep(0)
+            quiet = 0 if busy or self._made != made else quiet + 1
+
+
+class _TrackedProtocol(asyncio.StreamReaderProtocol):
+    """Stream protocol that records its transport on the owning Server."""
+
+    def __init__(self, server: Server) -> None:
+        loop = asyncio.get_running_loop()
+        super().__init__(asyncio.StreamReader(loop=loop), server._serve, loop=loop)
+        self._owner = server
+        self._tracked: asyncio.BaseTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self._tracked = transport
+        self._owner._transports.add(transport)
+        super().connection_made(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if self._tracked is not None:
+            self._owner._transports.discard(self._tracked)
+        super().connection_lost(exc)
 
 
 async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
