@@ -4,7 +4,11 @@
 A scenario is a TOML file with an optional ``[target]`` table (the server
 to start, see :mod:`shardnet.bench.target`), a ``[defaults]`` table of
 :class:`~shardnet.bench.workload.Workload` settings, and the runs: a
-``[[runs]]`` list, each entry overriding the defaults.
+``[[runs]]`` list, each entry overriding the defaults, and/or a
+``[matrix]`` table whose list values are combined as a cartesian
+product (``conns = [1, 64]`` and ``depth = [1, 16]`` make four runs).
+Matrix runs are named after the settings that vary, such as
+``conns=64 depth=16``, which keeps names stable for ``compare``.
 
 A run's ``port`` may name one of the target's ports as ``"{tcp}"``.
 Without one, the port is picked by protocol: the ``udp`` port for UDP
@@ -19,6 +23,7 @@ started, so a typo fails fast instead of after minutes of benchmarking.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import re
 import shlex
 from collections.abc import Mapping
@@ -34,7 +39,7 @@ from .workload import Workload
 __all__ = ["RunSpec", "Scenario", "TargetSpec", "load_scenario", "parse_scenario"]
 
 _PORT_REF = re.compile(r"^\{(\w+)\}$")
-_TOP_KEYS = {"name", "description", "target", "defaults", "runs"}
+_TOP_KEYS = {"name", "description", "target", "defaults", "runs", "matrix"}
 MAX_RUNS = 10_000
 
 
@@ -137,10 +142,39 @@ def _target(data: Any) -> TargetSpec:
     return build(TargetSpec, data, path="target")
 
 
+def _matrix(data: Any) -> list[dict[str, Any]]:
+    """Cartesian product of a ``[matrix]`` table, in key order."""
+    if not isinstance(data, Mapping) or not data:
+        raise ConfigError("matrix", "expected a non-empty table")
+    if "name" in data:
+        raise ConfigError("matrix.name", "matrix runs are named automatically")
+    axes: list[tuple[str, list[Any]]] = []
+    total = 1
+    for key, value in data.items():
+        values = list(value) if isinstance(value, list) else [value]
+        if not values:
+            raise ConfigError(f"matrix.{key}", "needs at least one value")
+        axes.append((key, values))
+        total *= len(values)
+    if total > MAX_RUNS:
+        raise ConfigError("matrix", f"expands to {total} runs (limit {MAX_RUNS})")
+    varying = [key for key, values in axes if len(values) > 1] or [axes[0][0]]
+    rows = [
+        dict(combo)
+        for combo in itertools.product(*([(k, v) for v in vs] for k, vs in axes))
+    ]
+    for row in rows:
+        row["name"] = " ".join(f"{k}={row[k]}" for k in varying)
+    return rows
+
+
 def _runs(data: Mapping[str, Any], defaults: Mapping[str, Any]) -> list[RunSpec]:
-    raw = data.get("runs", [{}])
+    explicit = "runs" in data or "matrix" in data
+    raw = data.get("runs", [] if explicit else [{}])
     if not isinstance(raw, list) or not all(isinstance(r, Mapping) for r in raw):
         raise ConfigError("runs", "expected a list of tables ([[runs]])")
+    if "matrix" in data:
+        raw = [*raw, *_matrix(data["matrix"])]
     runs = []
     for i, entry in enumerate(raw):
         settings = {**defaults, **entry}

@@ -140,3 +140,52 @@ def test_load_scenario_reports_bad_toml(tmp_path: Path) -> None:
     path.write_text("[defaults\n")
     with pytest.raises(ConfigError, match="invalid TOML"):
         load_scenario(path)
+
+
+def test_matrix_is_a_cartesian_product() -> None:
+    sc = parse(
+        "[defaults]\nport = 7000\n"
+        '[matrix]\nproto = "tcp"\nconns = [1, 64]\nsize = [64, 4096]\ndepth = [1, 16]\n'
+    )
+    assert len(sc.runs) == 8
+    assert sc.runs[0].name == "conns=1 size=64 depth=1"
+    assert sc.runs[-1].name == "conns=64 size=4096 depth=16"
+    combos = {(w.conns, w.size, w.depth) for w in (r.workload() for r in sc.runs)}
+    assert len(combos) == 8
+    assert all(r.workload().proto == "tcp" for r in sc.runs)
+
+
+def test_matrix_follows_explicit_runs() -> None:
+    sc = parse(
+        '[defaults]\nport = 1\n[[runs]]\nname = "first"\n[matrix]\ndepth = [2, 4]\n'
+    )
+    assert [r.name for r in sc.runs] == ["first", "depth=2", "depth=4"]
+
+
+def test_matrix_of_scalars_is_one_run() -> None:
+    sc = parse("[defaults]\nport = 1\n[matrix]\nconns = 3\ndepth = 2\n")
+    assert [r.name for r in sc.runs] == ["conns=3"]
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ("matrix = 1", "matrix"),
+        ("[matrix]", "matrix"),
+        ('[matrix]\nname = ["a"]', "matrix.name"),
+        ("[matrix]\nconns = []", "matrix.conns"),
+        ("[matrix]\nconns = [1, 0]", "runs.conns=0.conns"),
+        (
+            "[matrix]\na = ["
+            + ",".join(["1"] * 101)
+            + "]\nb = ["
+            + ",".join(["1"] * 101)
+            + "]",
+            "matrix",
+        ),
+    ],
+)
+def test_matrix_validation(text: str, key: str) -> None:
+    with pytest.raises(ConfigError) as info:
+        parse(text)
+    assert info.value.key == key
