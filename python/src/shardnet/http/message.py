@@ -22,6 +22,7 @@ from .errors import HttpError
 from .flow import ByteStream
 from .forms import MultiDict, parse_header_params, parse_urlencoded
 from .headers import HeaderInput, Headers
+from .multipart import MultipartForm, MultipartLimits, parse_multipart
 from .parser import RequestHead
 
 __all__ = ["Handler", "Request", "Response"]
@@ -98,6 +99,14 @@ class Request:
         except UnicodeDecodeError:
             raise HttpError(400, "form body must be percent-encoded") from None
         return parse_urlencoded(text, max_fields=self.max_form_fields)
+
+    async def multipart(self, limits: MultipartLimits | None = None) -> MultipartForm:
+        """Fields and files of a ``multipart/form-data`` body, streamed
+        from the socket through the incremental parser."""
+        content_type = self.headers.get("content-type") or ""
+        if self.content_type != "multipart/form-data":
+            raise HttpError(415, "expected multipart/form-data")
+        return await parse_multipart(self.body, content_type, limits)
 
     async def read(self) -> bytes:
         """The whole body; 413 past ``max_body``. Safe to call twice."""
