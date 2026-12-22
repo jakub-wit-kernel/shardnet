@@ -4,6 +4,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import select
+import socket
+import time
 
 import pytest
 
@@ -89,3 +92,25 @@ async def test_stopped_worker_refuses_connections() -> None:
     await w.stop()
     with pytest.raises(ConnectionRefusedError):
         await connect(port)
+
+
+async def test_listen_backlog_is_not_reset_by_asyncio() -> None:
+    """Handshakes complete in the kernel queue up to the configured backlog."""
+    n = 300
+    async with running_worker(RecordingHandler(), backlog=1024) as w:
+        clients = [socket.socket() for _ in range(n)]
+        try:
+            for s in clients:
+                s.setblocking(False)
+                s.connect_ex(("127.0.0.1", w.tcp_port))
+            # The loop is not running, so nothing is accepted meanwhile:
+            # only the listen queue can hold these connections.
+            deadline = time.monotonic() + 2.0
+            pending = set(clients)
+            while pending and time.monotonic() < deadline:
+                _, ready, _ = select.select([], list(pending), [], 0.05)
+                pending.difference_update(ready)
+            assert not pending, f"{len(pending)} handshakes never completed"
+        finally:
+            for s in clients:
+                s.close()

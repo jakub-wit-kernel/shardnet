@@ -100,7 +100,11 @@ class Worker:
             if self._want_tcp >= 0:
                 sock = bind_tcp(cfg.host, self._want_tcp, backlog=cfg.backlog)
                 self._tcp_port = _port_of(sock)
-                self._server = await loop.create_server(self._new_connection, sock=sock)
+                # create_server() calls listen() again with its own backlog
+                # (100 by default), which would override ours.
+                self._server = await loop.create_server(
+                    self._new_connection, sock=sock, backlog=cfg.backlog
+                )
         except BaseException:
             await self._close_sockets()
             raise
