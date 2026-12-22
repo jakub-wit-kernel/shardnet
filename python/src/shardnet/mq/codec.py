@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from shardnet.common.errors import ProtocolError
 
 __all__ = [
+    "DEFAULT_MAX_FRAME_BYTES",
     "FLAG_ERROR",
     "FLAG_RESPONSE",
     "FRAME_VERSION",
@@ -47,6 +48,9 @@ HEADER_SIZE = HEADER.size
 
 FLAG_RESPONSE = 0x01
 FLAG_ERROR = 0x02
+_KNOWN_FLAGS = FLAG_RESPONSE | FLAG_ERROR
+
+DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
 class FrameError(ProtocolError):
@@ -76,9 +80,17 @@ class Frame:
         return bool(self.flags & FLAG_ERROR)
 
 
-def encode_frame(frame: Frame) -> bytes:
-    """Header plus payload, ready to write to a socket."""
+def encode_frame(frame: Frame, max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> bytes:
+    """Header plus payload, ready to write to a socket.
+
+    Refusing to encode an oversized frame here gives the sender a clear
+    error instead of a peer that drops the connection.
+    """
     payload = frame.payload
+    if len(payload) > max_frame_bytes:
+        raise FrameError(
+            f"payload of {len(payload)} bytes exceeds the {max_frame_bytes} byte limit"
+        )
     header = HEADER.pack(
         MAGIC,
         FRAME_VERSION,
@@ -97,10 +109,20 @@ class FrameDecoder:
 
     Call :meth:`feed` with each chunk read from the transport; it returns
     every frame completed by that chunk, in order.
+
+    The declared length is checked against ``max_frame_bytes`` as soon as
+    the header is in, before any of the payload is buffered, so a peer
+    cannot make the decoder hold more than one maximum-size frame plus
+    the chunk being fed. After a :class:`FrameError` the decoder stays
+    failed: the stream position is lost and every later call raises.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> None:
+        if max_frame_bytes <= 0:
+            raise ValueError("max_frame_bytes must be positive")
+        self.max_frame_bytes = max_frame_bytes
         self._buf = bytearray()
+        self._error: FrameError | None = None
 
     @property
     def buffered(self) -> int:
@@ -108,6 +130,16 @@ class FrameDecoder:
         return len(self._buf)
 
     def feed(self, data: bytes | bytearray | memoryview) -> list[Frame]:
+        if self._error is not None:
+            raise self._error
+        try:
+            return self._feed(data)
+        except FrameError as e:
+            self._error = e
+            self._buf.clear()
+            raise
+
+    def _feed(self, data: bytes | bytearray | memoryview) -> list[Frame]:
         self._buf += data
         frames: list[Frame] = []
         pos = 0
@@ -120,6 +152,13 @@ class FrameDecoder:
                 raise FrameError(f"bad magic 0x{magic:04x}")
             if version != FRAME_VERSION:
                 raise FrameError(f"unsupported frame version {version}")
+            if flags & ~_KNOWN_FLAGS:
+                raise FrameError(f"reserved flag bits set: 0x{flags:02x}")
+            if length > self.max_frame_bytes:
+                raise FrameError(
+                    f"frame of {length} bytes exceeds the "
+                    f"{self.max_frame_bytes} byte limit"
+                )
             end = pos + HEADER_SIZE + length
             if len(buf) < end:
                 break

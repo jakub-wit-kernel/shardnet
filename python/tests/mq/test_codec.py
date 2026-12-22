@@ -118,3 +118,54 @@ def test_unknown_frame_version() -> None:
     data[2] = 9
     with pytest.raises(FrameError, match="version 9"):
         FrameDecoder().feed(bytes(data))
+
+
+def test_oversized_frame_rejected_from_header() -> None:
+    data = encode_frame(Frame(1, 0, 1, b"x" * 1000))
+    decoder = FrameDecoder(max_frame_bytes=999)
+    with pytest.raises(FrameError, match="exceeds"):
+        decoder.feed(data[:HEADER_SIZE])
+    assert decoder.buffered == 0
+
+
+def test_frame_at_the_limit_is_accepted() -> None:
+    frame = Frame(1, 0, 1, b"x" * 1000)
+    assert FrameDecoder(max_frame_bytes=1000).feed(encode_frame(frame)) == [frame]
+
+
+def test_encoder_refuses_oversized_payload() -> None:
+    with pytest.raises(FrameError, match="limit"):
+        encode_frame(Frame(1, 0, 1, b"x" * 11), max_frame_bytes=10)
+
+
+def test_reserved_flags_rejected() -> None:
+    data = bytearray(encode_frame(Frame(1, 0, 1, b"")))
+    data[3] = 0x80
+    with pytest.raises(FrameError, match="reserved"):
+        FrameDecoder().feed(bytes(data))
+
+
+def test_decoder_stays_failed_after_an_error() -> None:
+    decoder = FrameDecoder()
+    with pytest.raises(FrameError):
+        decoder.feed(b"\x00" * HEADER_SIZE)
+    good = encode_frame(Frame(1, 0, 1, b"ok"))
+    with pytest.raises(FrameError, match="magic"):
+        decoder.feed(good)
+
+
+def test_invalid_limit() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        FrameDecoder(max_frame_bytes=0)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_fuzz_random_bytes_never_hang(seed: int) -> None:
+    rng = random.Random(seed)
+    decoder = FrameDecoder(max_frame_bytes=4096)
+    try:
+        for _ in range(50):
+            decoder.feed(rng.randbytes(rng.randrange(1, 200)))
+    except FrameError:
+        return
+    pytest.fail("random bytes decoded without a framing error")
