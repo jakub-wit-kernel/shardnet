@@ -231,3 +231,36 @@ class UdpServer:
     async def __aexit__(self, *exc: object) -> None:
         assert self.proto.transport is not None
         self.proto.transport.close()
+
+
+async def resp_errors(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    """Answer every command with an error reply."""
+    while True:
+        await read_resp_command(reader)
+        writer.write(b"-ERR read only replica\r\n")
+        await writer.drain()
+
+
+async def http_truncated(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    """Answer once, then promise 100 bytes of body, send 10 and hang up."""
+    await reader.readuntil(b"\r\n\r\n")
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+    await writer.drain()
+
+
+def reply_and_close(data: bytes) -> Handler:
+    """Answer the first read with ``data`` and hang up."""
+
+    async def handler(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        if await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+
+    return handler
