@@ -124,7 +124,7 @@ class RuntimeService:
             await self._metrics.stop()
             self._metrics = None
         await self.runtime.stop(drain)
-        log.info("stats: %s", (await self.stats()).format())
+        _log_stats(await self.stats(), final=True)
 
     async def _start_metrics(self, port: int) -> None:
         runtime = self.runtime
@@ -151,6 +151,14 @@ class RuntimeService:
         while True:
             await asyncio.sleep(self._stats_interval)
             try:
-                log.info("stats: %s", (await self.stats()).format())
+                _log_stats(await self.stats(), final=False)
             except Exception:
                 log.exception("collecting stats failed")
+
+
+def _log_stats(stats: Stats, *, final: bool) -> None:
+    # The text line matches snserver's; JSON logs also get the fields as
+    # numbers so a log pipeline need not parse the message.
+    log.info(
+        "stats: %s", stats.format(), extra={"stats": stats.to_dict(), "final": final}
+    )

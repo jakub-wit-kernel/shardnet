@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import socket
 
 import pytest
 
 from shardnet.common.lifecycle import Service
+from shardnet.common.log import configure_logging
 from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.echo import EchoHandler
 from shardnet.runtime.server import Server
@@ -58,6 +60,30 @@ async def test_logs_stats_periodically_and_at_exit(log_stream: io.StringIO) -> N
     lines = re.findall(r"stats: active=\d+ accepted=\d+ .*", log_stream.getvalue())
     assert len(lines) >= 2
     assert lines[-1].startswith("stats: active=0 accepted=1 ")
+
+
+async def test_json_logs_carry_the_stats_as_fields() -> None:
+    stream = io.StringIO()
+    configure_logging("info", "json", stream=stream)
+    try:
+        svc = make(stats_interval=0.02)
+        await svc.start()
+        try:
+            await echo_once(svc.tcp_port, b"x")
+            await eventually(
+                lambda: '"accepted": 1' in stream.getvalue(), what="stats record"
+            )
+        finally:
+            await svc.stop(1.0)
+    finally:
+        configure_logging("warn", stream=io.StringIO())
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    stats = [r for r in records if "stats" in r]
+    assert not stats[0]["final"]
+    assert stats[-1]["final"]
+    assert stats[-1]["stats"]["accepted"] == 1
+    assert stats[-1]["stats"]["bytes_in"] == 1
+    assert stats[-1]["msg"].startswith("stats: active=0 accepted=1 ")
 
 
 async def test_no_periodic_logging_by_default(log_stream: io.StringIO) -> None:
