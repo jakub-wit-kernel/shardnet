@@ -119,3 +119,75 @@ def test_ejections_are_reported_with_the_upstream_name() -> None:
     for _ in range(3):
         web.outlier.connect_failure(ep, 0.0)
     assert seen == [("web", "127.0.0.1:9001")]
+
+
+def reloaded(old: GatewayState, text: str) -> GatewayState:
+    return GatewayState(
+        parse_config(tomllib.loads(text)), generation=old.generation + 1, previous=old
+    )
+
+
+def test_unchanged_endpoints_keep_their_state_across_a_reload() -> None:
+    old = build()
+    web = old.upstreams["web"]
+    kept, dropped = web.endpoints
+    kept.healthy = False
+    kept.ejected_until = 99.0
+    kept.inflight = 2
+    text = CONFIG.replace(
+        '{ address = "127.0.0.1:9001", weight = 3 }, { address = "127.0.0.1:9002" }',
+        '{ address = "127.0.0.1:9001", weight = 5 }, { address = "127.0.0.1:9004" }',
+    )
+    new = reloaded(old, text)
+    first, added = new.upstreams["web"].endpoints
+    assert first is kept
+    assert first.weight == 5
+    assert not first.healthy
+    assert first.inflight == 2
+    assert added is not dropped
+    assert added.healthy
+    assert new.generation == 8
+
+
+def test_pools_carry_over_and_dropped_ones_are_retired() -> None:
+    old = build()
+    text = CONFIG.replace("127.0.0.1:9002", "127.0.0.1:9004")
+    new = reloaded(old, text)
+    assert new.pools["127.0.0.1:9001"] is old.pools["127.0.0.1:9001"]
+    assert old.retire(new) == 1
+    assert old.pools["127.0.0.1:9002"].retired
+    assert not new.pools["127.0.0.1:9001"].retired
+
+
+def test_unchanged_policies_are_kept_and_changed_ones_rebuilt() -> None:
+    old = build()
+    same = reloaded(old, CONFIG)
+    assert same.upstreams["web"].breaker is old.upstreams["web"].breaker
+    assert same.upstreams["web"].budget is old.upstreams["web"].budget
+    assert same.limiters["slow"] is old.limiters["slow"]
+    old_api = next(iter(old.routes))
+    new_api = next(iter(same.routes))
+    assert new_api.concurrency is old_api.concurrency
+
+    changed = reloaded(
+        old,
+        CONFIG.replace("limit = 1\n", "limit = 2\n")
+        .replace(
+            "[upstreams.circuit_breaker]",
+            '[upstreams.circuit_breaker]\nopen_timeout = "1s"',
+        )
+        .replace("max_concurrent = 2", "max_concurrent = 3"),
+    )
+    assert changed.upstreams["web"].breaker is not old.upstreams["web"].breaker
+    assert changed.limiters["slow"] is not old.limiters["slow"]
+    assert next(iter(changed.routes)).concurrency is not old_api.concurrency
+
+
+def test_endpoints_moving_between_upstreams_start_fresh() -> None:
+    old = build()
+    old.upstreams["sticky"].endpoints[1].healthy = False
+    text = CONFIG.replace('name = "sticky"', 'name = "renamed"').replace(
+        'upstream = "sticky"', 'upstream = "renamed"'
+    )
+    new = reloaded(old, text)
+    assert all(ep.healthy for ep in new.upstreams["renamed"].endpoints)

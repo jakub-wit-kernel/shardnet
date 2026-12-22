@@ -9,6 +9,16 @@ the connection pools. It is built in one go from a
 mutable parts are the counters inside endpoints, limiters and pools),
 which is what makes reloading a matter of building a new state and
 swapping one reference.
+
+Building with ``previous`` carries runtime state over from the
+generation being replaced, so a reload loses nothing it does not have
+to: an endpoint whose upstream and address are unchanged keeps its
+:class:`~.endpoint.Endpoint` object (health verdict, ejection, slow
+start and in-flight count), its connection pool and its idle
+connections; breakers, retry budgets, rate limiters and concurrency
+limiters whose settings did not change are kept too, so a reload is not
+a way around a limit. In-flight requests keep using the objects they
+started with.
 """
 
 from __future__ import annotations
@@ -19,7 +29,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from shardnet.common.netutil import parse_address
+from shardnet.common.netutil import format_address, parse_address
 
 from .balancer import Balancer, ConsistentHash, HashKey, make_balancer
 from .breaker import CircuitBreaker
@@ -57,6 +67,7 @@ class UpstreamGroup:
         clock: Clock = time.monotonic,
         rng: random.Random | None = None,
         on_eject: EjectHook | None = None,
+        previous: UpstreamGroup | None = None,
     ) -> None:
         self.name = config.name
         self.config = config
@@ -84,21 +95,30 @@ class UpstreamGroup:
 
         self.outlier = OutlierDetector(policy, endpoints, on_eject=ejected)
         cb = config.circuit_breaker
-        self.breaker = (
-            None
-            if cb is None
-            else CircuitBreaker(
+        rb = config.retry_budget
+        self.breaker: CircuitBreaker | None
+        self.budget: RetryBudget
+        if previous is not None and previous.config.circuit_breaker == cb:
+            self.breaker = previous.breaker
+        elif cb is None:
+            self.breaker = None
+        else:
+            self.breaker = CircuitBreaker(
                 failure_threshold=cb.failure_threshold,
                 open_timeout=cb.open_timeout,
                 half_open_requests=cb.half_open_requests,
                 success_threshold=cb.success_threshold,
                 clock=clock,
             )
-        )
-        rb = config.retry_budget
-        self.budget = RetryBudget(
-            ratio=rb.ratio, min_retries=rb.min_retries, window=rb.window, clock=clock
-        )
+        if previous is not None and previous.config.retry_budget == rb:
+            self.budget = previous.budget
+        else:
+            self.budget = RetryBudget(
+                ratio=rb.ratio,
+                min_retries=rb.min_retries,
+                window=rb.window,
+                clock=clock,
+            )
 
     def pick(self, now: float, tried: set[str], key: str | None) -> Endpoint | None:
         """An available endpoint, preferring ones this request has not tried."""
@@ -157,6 +177,21 @@ class Route:
         }
 
 
+def _concurrency(rc: RouteConfig, before: Route | None) -> ConcurrencyLimiter | None:
+    """The route's limiter, kept across a reload if its settings are unchanged."""
+    if not rc.max_concurrent:
+        return None
+    if before is not None and before.concurrency is not None:
+        old = before.config
+        if (old.max_concurrent, old.queue, old.queue_timeout) == (
+            rc.max_concurrent,
+            rc.queue,
+            rc.queue_timeout,
+        ):
+            return before.concurrency
+    return ConcurrencyLimiter(rc.max_concurrent, rc.queue, rc.queue_timeout)
+
+
 def _limiter(policy: RateLimitConfig) -> KeyedLimiter:
     return KeyedLimiter(
         policy.algorithm,
@@ -178,6 +213,7 @@ class GatewayState:
         clock: Clock = time.monotonic,
         rng: random.Random | None = None,
         on_eject: EjectHook | None = None,
+        previous: GatewayState | None = None,
     ) -> None:
         self.config = config
         self.generation = generation
@@ -189,23 +225,30 @@ class GatewayState:
         self.pools: dict[str, ConnectionPool] = {}
         self.upstreams: dict[str, UpstreamGroup] = {}
         for up in config.upstreams:
+            before = previous.upstreams.get(up.name) if previous else None
+            known = {ep.key: ep for ep in before.endpoints} if before else {}
             endpoints = [
-                self._endpoint(up, ep.address, ep.weight) for ep in up.endpoints
+                self._endpoint(up, ep.address, ep.weight, known) for ep in up.endpoints
             ]
             for ep in endpoints:
                 if ep.key not in self.pools:
-                    self.pools[ep.key] = ConnectionPool(
-                        ep.host,
-                        ep.port,
-                        max_idle=up.max_idle,
-                        idle_timeout=up.idle_timeout,
-                        clock=clock,
-                    )
+                    self.pools[ep.key] = self._pool(up, ep, previous, clock)
             self.upstreams[up.name] = UpstreamGroup(
-                up, endpoints, clock=clock, rng=rng, on_eject=on_eject
+                up, endpoints, clock=clock, rng=rng, on_eject=on_eject, previous=before
             )
-        self.limiters = {p.name: _limiter(p) for p in config.rate_limits}
+        old_policies = (
+            {p.name: p for p in previous.config.rate_limits} if previous else {}
+        )
+        self.limiters: dict[str, KeyedLimiter] = {
+            p.name: (
+                previous.limiters[p.name]
+                if previous is not None and old_policies.get(p.name) == p
+                else _limiter(p)
+            )
+            for p in config.rate_limits
+        }
         policies = {p.name: p for p in config.rate_limits}
+        old_routes = {r.name: r for r in previous.routes} if previous else {}
         routes: list[tuple[Match, Route]] = []
         for rc in config.routes:
             policy = policies.get(rc.rate_limit) if rc.rate_limit else None
@@ -218,19 +261,52 @@ class GatewayState:
                 deny=CidrSet(rc.deny),
                 limiter=self.limiters[policy.name] if policy else None,
                 limit_key=policy.key if policy else "ip",
-                concurrency=(
-                    ConcurrencyLimiter(rc.max_concurrent, rc.queue, rc.queue_timeout)
-                    if rc.max_concurrent
-                    else None
-                ),
+                concurrency=_concurrency(rc, old_routes.get(rc.name)),
                 backoff=Backoff(rc.retry_backoff, rc.retry_backoff_max, rng),
             )
             routes.append((matcher, route))
         self.routes: RouteTable[Route] = RouteTable(routes)
 
-    def _endpoint(self, up: UpstreamConfig, address: str, weight: int) -> Endpoint:
+    @staticmethod
+    def _endpoint(
+        up: UpstreamConfig, address: str, weight: int, known: dict[str, Endpoint]
+    ) -> Endpoint:
         host, port = parse_address(address)
-        return Endpoint(host, port, weight, slow_start=up.slow_start)
+        ep = known.get(format_address(host, port))
+        if ep is None:
+            return Endpoint(host, port, weight, slow_start=up.slow_start)
+        ep.weight = weight
+        ep.slow_start = up.slow_start
+        return ep
+
+    @staticmethod
+    def _pool(
+        up: UpstreamConfig,
+        ep: Endpoint,
+        previous: GatewayState | None,
+        clock: Clock,
+    ) -> ConnectionPool:
+        pool = previous.pools.get(ep.key) if previous else None
+        if pool is None:
+            return ConnectionPool(
+                ep.host,
+                ep.port,
+                max_idle=up.max_idle,
+                idle_timeout=up.idle_timeout,
+                clock=clock,
+            )
+        pool.max_idle = up.max_idle
+        pool.idle_timeout = up.idle_timeout
+        return pool
+
+    def retire(self, successor: GatewayState) -> int:
+        """Retire the pools ``successor`` dropped; return how many."""
+        dropped = 0
+        for key, pool in self.pools.items():
+            if successor.pools.get(key) is not pool:
+                pool.retire()
+                dropped += 1
+        return dropped
 
     def endpoints(self) -> Iterator[tuple[UpstreamGroup, Endpoint]]:
         for group in self.upstreams.values():
