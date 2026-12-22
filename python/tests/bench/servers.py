@@ -193,3 +193,41 @@ def delayed_echo(delay: float) -> Handler:
             await writer.drain()
 
     return handler
+
+
+class UdpEcho(asyncio.DatagramProtocol):
+    """Echo datagrams, dropping every ``drop_every``-th one (0: none)."""
+
+    def __init__(self, drop_every: int = 0, *, reply: bool = True) -> None:
+        self.drop_every = drop_every
+        self.reply = reply
+        self.received = 0
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.received += 1
+        if not self.reply or (self.drop_every and self.received % self.drop_every == 0):
+            return
+        assert self.transport is not None
+        self.transport.sendto(data, addr)
+
+
+class UdpServer:
+    def __init__(self, proto: UdpEcho) -> None:
+        self.proto = proto
+        self.port = 0
+
+    async def __aenter__(self) -> UdpServer:
+        loop = asyncio.get_running_loop()
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: self.proto, local_addr=("127.0.0.1", 0)
+        )
+        self.port = transport.get_extra_info("sockname")[1]
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self.proto.transport is not None
+        self.proto.transport.close()

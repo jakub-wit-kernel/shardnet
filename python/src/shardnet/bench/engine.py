@@ -44,6 +44,7 @@ from shardnet.common.netutil import format_address
 from .conn import Clock, Conn, open_stream
 from .schedule import OpenLoop, Schedule
 from .stats import ErrorKind, Recorder, RecorderSnapshot
+from .udp import open_datagram
 from .wire import make_codec
 from .wire.base import Codec
 from .workload import Workload
@@ -109,7 +110,9 @@ class Engine:
         self.workload = workload
         self.clock = clock
         self.recorder = recorder if recorder is not None else Recorder(clock)
-        self.codec = codec if codec is not None else make_codec(workload)
+        if codec is None and workload.proto != "udp":
+            codec = make_codec(workload)
+        self.codec = codec
         self.done = False
         self.last_error = ""
         self._open: set[Conn] = set()  # every live connection, even orphans
@@ -125,6 +128,17 @@ class Engine:
 
     async def connect(self, slot: _Slot) -> Conn:
         w = self.workload
+        if self.codec is None:
+            return await open_datagram(
+                w.host,
+                w.port,
+                w.size,
+                self.recorder,
+                slot,
+                loss_timeout=w.udp_loss,
+                clock=self.clock,
+                registry=self._open,
+            )
         return await open_stream(
             w.host,
             w.port,

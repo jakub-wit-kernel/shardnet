@@ -113,6 +113,7 @@ async def test_slow_server_within_the_timeout_shows_in_latency() -> None:
 def test_sweep_interval_is_a_quarter_of_the_timeout() -> None:
     assert Engine(workload(1, timeout=0.4)).sweep_interval() == 0.1
     assert Engine(workload(1, timeout=60)).sweep_interval() == 0.25
+    assert Engine(workload(1, proto="udp", udp_loss=0.2)).sweep_interval() == 0.05
 
 
 async def test_ramp_spreads_connection_opens() -> None:
