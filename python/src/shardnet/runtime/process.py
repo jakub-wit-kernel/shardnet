@@ -7,7 +7,9 @@ fresh event loop, driven over a control channel by the supervisor:
 1. :func:`reset_after_fork` scrubs state inherited from the parent.
 2. :func:`serve_worker` binds, reports ``ready``, answers ``stats``
    requests and drains on ``stop``, on SIGTERM, or when the supervisor
-   disappears (its end of the channel reaches EOF).
+   disappears (its end of the channel reaches EOF). It also pushes its
+   stats every ``report_interval`` seconds unasked, so a worker that
+   crashes takes at most one interval's worth of counters with it.
 
 Fork safety: the child is created by ``os.fork()`` from inside the
 supervisor's running loop. Nothing of that loop may be reused; the child
@@ -74,6 +76,7 @@ def run_worker_process(
     tcp_port: int | None,
     udp_port: int | None,
     default_drain: float,
+    report_interval: float = 1.0,
 ) -> int:
     """Body of a worker process after the fork; returns its exit status."""
     set_worker_tag(f"w{index}")
@@ -87,6 +90,7 @@ def run_worker_process(
                 tcp_port=tcp_port,
                 udp_port=udp_port,
                 default_drain=default_drain,
+                report_interval=report_interval,
             )
         )
     except Exception:
@@ -103,8 +107,12 @@ async def serve_worker(
     tcp_port: int | None = None,
     udp_port: int | None = None,
     default_drain: float = 5.0,
+    report_interval: float = 1.0,
 ) -> int:
-    """Run one worker under supervisor control until told to stop."""
+    """Run one worker under supervisor control until told to stop.
+
+    ``report_interval`` <= 0 turns the unsolicited stats reports off.
+    """
     channel = await ControlChannel.open(channel_sock)
     worker = Worker(
         index,
@@ -127,7 +135,13 @@ async def serve_worker(
                     "udp_port": worker.udp_port,
                 }
             )
-            drain = await _serve_commands(worker, channel, term, default_drain)
+            reporter = asyncio.ensure_future(
+                _report_stats(worker, channel, report_interval)
+            )
+            try:
+                drain = await _serve_commands(worker, channel, term, default_drain)
+            finally:
+                reporter.cancel()
         await worker.stop(drain)
         with contextlib.suppress(ConnectionError):
             await channel.send(
@@ -166,6 +180,29 @@ async def _serve_commands(
     return drain
 
 
+async def _report_stats(
+    worker: Worker, channel: ControlChannel, interval: float
+) -> None:
+    if interval <= 0:
+        return
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await channel.send(_stats_message(worker, None))
+        except ConnectionError:
+            return
+
+
+def _stats_message(worker: Worker, seq: object) -> dict[str, object]:
+    """A stats report; ``seq`` is None when nobody asked for it."""
+    return {
+        "op": "stats",
+        "seq": seq,
+        "worker": worker.index,
+        "stats": worker.stats().to_dict(),
+    }
+
+
 async def _commands(worker: Worker, channel: ControlChannel) -> float | None:
     """Handle requests; returns the requested drain, None if the peer left."""
     while True:
@@ -179,10 +216,8 @@ async def _commands(worker: Worker, channel: ControlChannel) -> float | None:
             return None
         op = msg["op"]
         if op == "stats":
-            reply = {"op": "stats", "seq": msg.get("seq"), "worker": worker.index}
-            reply["stats"] = worker.stats().to_dict()
             with contextlib.suppress(ConnectionError):
-                await channel.send(reply)
+                await channel.send(_stats_message(worker, msg.get("seq")))
         elif op == "stop":
             drain = msg.get("drain")
             if isinstance(drain, int | float) and not isinstance(drain, bool):

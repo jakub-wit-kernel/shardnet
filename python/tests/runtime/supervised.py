@@ -63,6 +63,7 @@ async def main(args: argparse.Namespace) -> int:
             window=30.0,
         ),
         kill_grace=args.kill_grace,
+        report_interval=0.05,
     )
     stop = ShutdownSignal()
     failed = False

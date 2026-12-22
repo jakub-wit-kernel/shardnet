@@ -11,7 +11,8 @@ The supervisor:
 - forks worker 0 first and learns the ports it bound (port 0 picks one),
   then forks the rest onto the same ports, like ``sn_server_create``;
 - talks to each worker over a socketpair carrying JSON lines
-  (:mod:`~shardnet.runtime.control`): readiness, stats, stop;
+  (:mod:`~shardnet.runtime.control`): readiness, stats on request and
+  pushed every ``report_interval`` seconds, stop;
 - watches each child through a pidfd, so a crash is noticed at once
   without SIGCHLD handlers or asyncio's deprecated child watchers;
 - restarts crashed workers after an exponential backoff, and gives a
@@ -136,6 +137,7 @@ class Supervisor:
         restart: RestartPolicy | None = None,
         start_timeout: float = 10.0,
         kill_grace: float = 2.0,
+        report_interval: float = 1.0,
     ) -> None:
         self.config = config
         self.restart_policy = restart if restart is not None else RestartPolicy()
@@ -143,6 +145,7 @@ class Supervisor:
         self._drain = drain
         self._start_timeout = start_timeout
         self._kill_grace = kill_grace
+        self._report_interval = report_interval
         self._slots: list[_Slot] = []
         self._ports: tuple[int | None, int | None] = (None, None)
         self._close_in_child: list[socket.socket | int] = []
@@ -292,6 +295,7 @@ class Supervisor:
                     tcp_port=tcp,
                     udp_port=udp,
                     default_drain=self._drain,
+                    report_interval=self._report_interval,
                 )
             finally:
                 os._exit(code)
@@ -436,11 +440,13 @@ class Supervisor:
                 if not slot.ready.done():
                     slot.ready.set_result(msg)
             elif op == "stats":
-                fut = slot.pending.pop(_int(msg.get("seq")), None)
                 stats = Stats.from_dict(_mapping(msg.get("stats")))
                 slot.last_stats = stats
-                if fut is not None and not fut.done():
-                    fut.set_result(stats)
+                seq = msg.get("seq")
+                if seq is not None:
+                    fut = slot.pending.pop(_int(seq), None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(stats)
             elif op == "stopped":
                 slot.last_stats = Stats.from_dict(_mapping(msg.get("stats")))
             else:

@@ -11,7 +11,8 @@ op             direction  meaning
 ``ready``      w -> s     sockets bound; carries ``pid``, ``tcp_port``,
                           ``udp_port``
 ``stats``      s -> w     request; ``seq`` identifies the request
-``stats``      w -> s     reply with the same ``seq`` and a ``stats`` object
+``stats``      w -> s     reply with the same ``seq`` and a ``stats`` object,
+                          or an unsolicited report with ``seq`` null
 ``stop``       s -> w     drain for ``drain`` seconds, then exit
 ``stopped``    w -> s     final ``stats`` just before a clean exit
 =============  =========  =================================================

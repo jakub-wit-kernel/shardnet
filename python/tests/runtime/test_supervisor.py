@@ -263,3 +263,15 @@ async def test_crashes_outside_the_window_are_forgotten() -> None:
     crash(3)
     assert not slot.given_up
     assert len(slot.crashes) == 1
+
+
+async def test_unsolicited_reports_update_the_last_known_stats() -> None:
+    sup = Supervisor(EchoHandler(), RuntimeConfig(workers=1))
+    slot = _Slot(0, asyncio.get_running_loop())
+    sup._slots = [slot]
+    sup._dispatch(slot, {"op": "stats", "seq": None, "stats": {"accepted": 4}})
+    assert slot.last_stats == Stats(accepted=4)
+    sup._dispatch(slot, {"op": "stats", "seq": None, "stats": {"accepted": -1}})
+    sup._dispatch(slot, {"op": "stats", "seq": "x", "stats": {"accepted": 5}})
+    sup._dispatch(slot, {"op": "mystery"})
+    assert slot.last_stats.accepted == 5

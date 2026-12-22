@@ -27,6 +27,7 @@ async def worker_under_control(
     **cfg: Any,
 ) -> AsyncIterator[tuple[ControlChannel, asyncio.Task[int], dict[str, Any]]]:
     default_drain = cfg.pop("default_drain", 1.0)
+    report_interval = cfg.pop("report_interval", 0.0)
     ours, theirs = socket.socketpair()
     chan = await ControlChannel.open(ours)
     task = asyncio.create_task(
@@ -36,6 +37,7 @@ async def worker_under_control(
             RuntimeConfig(host=HOST, udp_port=0, **cfg),
             theirs,
             default_drain=default_drain,
+            report_interval=report_interval,
         )
     )
     try:
@@ -140,3 +142,17 @@ async def test_reset_after_fork_closes_inherited_sockets() -> None:
         signal.signal(signal.SIGINT, previous)
         signal.signal(signal.SIGTERM, previous_term)
         b.close()
+
+
+async def test_pushes_stats_reports_unasked() -> None:
+    async with worker_under_control(report_interval=0.02) as (chan, _, ready):
+        await echo_once(ready["tcp_port"], b"abc")
+        for _ in range(50):
+            msg = await asyncio.wait_for(chan.recv(), 5)
+            assert msg is not None
+            assert msg["op"] == "stats"
+            assert msg["seq"] is None
+            if Stats.from_dict(msg["stats"]).bytes_in == 3:
+                break
+        else:
+            raise AssertionError("no report ever showed the echo")
