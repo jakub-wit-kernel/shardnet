@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Durability: snapshots on demand, on schedule and at shutdown.
+"""Durability: snapshots and the append-only file.
 
 SAVE writes a snapshot in the foreground. BGSAVE runs a
 :class:`~shardnet.kv.snapshot.SnapshotJob` as an asyncio task:
@@ -15,24 +15,36 @@ in time.
 ``save`` points trigger BGSAVE from the cron once enough changes are old
 enough, and a server with save points configured saves once more when
 it shuts down, as Redis does.
+
+With ``appendonly`` the persistence layer is also an engine propagator
+feeding :class:`~shardnet.kv.aof.AofWriter`. At startup an existing AOF
+wins over the snapshot, as it is the more recent record; when the AOF
+is enabled but missing, the snapshot is loaded and a fresh AOF is
+written from it, so turning the AOF on never starts from an empty
+dataset. A failed AOF write makes the server refuse writes with
+``-MISCONF`` until a retry from the cron succeeds: acknowledging writes
+that cannot be logged would silently lose them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from shardnet.common.log import get_logger
 
+from .aof import AofFormat, AofWriter, load_aof
 from .resp import ReplyError
 from .snapshot import (
     BinaryFormat,
     LoadResult,
     SnapshotJob,
     SnapshotWriter,
+    fsync_dir,
     load_snapshot,
     save_snapshot,
     snapshot_aux,
@@ -65,11 +77,21 @@ class Persistence:
         self.last_bgsave_seconds = -1
         self._bgsave: asyncio.Task[None] | None = None
         self._stopping = False
+        self.aof: AofWriter | None = None
+        # Why the last AOF write failed; empty while writes succeed.
+        self.aof_error = ""
+        self.aof_base_size = 0
+        self._fsync: asyncio.Future[None] | None = None
 
     @property
     def snapshot_path(self) -> Path:
         cfg = self.engine.config
         return Path(cfg.dir) / cfg.dbfilename
+
+    @property
+    def aof_path(self) -> Path:
+        cfg = self.engine.config
+        return Path(cfg.dir) / cfg.appendfilename
 
     @property
     def bgsave_in_progress(self) -> bool:
@@ -89,7 +111,31 @@ class Persistence:
         for job in self.jobs:
             job.preserve_db(db_index)
 
-    # -- loading --------------------------------------------------------------
+    # -- startup --------------------------------------------------------------
+
+    def start(self) -> None:
+        """Load the dataset and open the AOF; call once, before serving."""
+        cfg = self.engine.config
+        Path(cfg.dir).mkdir(parents=True, exist_ok=True)
+        if cfg.appendonly and self.aof_path.exists():
+            started = time.monotonic()
+            result = load_aof(self.aof_path, self.engine)
+            # Replaying is not client activity.
+            self.engine.reset_stats()
+            self.dirty_at_save = self.engine.keyspace.dirty
+            log.info(
+                "replayed %d commands from %s in %.3fs",
+                result.commands,
+                self.aof_path,
+                time.monotonic() - started,
+            )
+            self.aof = AofWriter(self.aof_path)
+            self.aof_base_size = self.aof.size
+        else:
+            self.load()
+            if cfg.appendonly:
+                self.create_aof()
+        self.engine.propagators.append(self.feed)
 
     def load(self) -> LoadResult | None:
         """Load the snapshot at startup, if there is one."""
@@ -191,10 +237,98 @@ class Persistence:
         if task is not None:
             await asyncio.shield(task)
 
+    # -- append-only file -----------------------------------------------------
+
+    def create_aof(self) -> None:
+        """Write the dataset as a new AOF, in the foreground, and append to it."""
+        path = self.aof_path
+        job = SnapshotJob(self.engine.keyspace, AofFormat())
+        tmp = path.with_name(f"temp-{os.getpid()}-{path.name}")
+        try:
+            with tmp.open("wb") as f:
+                while not job.done:
+                    f.write(job.step(1024))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        fsync_dir(path.parent)
+        self.aof = AofWriter(path, db=job.last_selected)
+        self.aof_base_size = self.aof.size
+
+    def feed(self, db_index: int, commands: list[list[bytes]]) -> None:
+        """Engine propagator: queue logged writes for the AOF."""
+        if self.aof is not None:
+            self.aof.feed(db_index, commands)
+
+    def flush_aof(self) -> None:
+        """Write buffered AOF data, and fsync it under ``appendfsync always``."""
+        aof = self.aof
+        if aof is None or not aof.pending:
+            return
+        try:
+            aof.write()
+            if self.engine.config.appendfsync == "always":
+                aof.fsync()
+        except OSError as e:
+            if not self.aof_error:
+                log.warning("writing %s failed: %s", aof.path, e)
+            self.aof_error = e.strerror or str(e)
+            return
+        if self.aof_error:
+            log.info("writing %s works again", aof.path)
+            self.aof_error = ""
+
+    def _fsync_in_background(self, aof: AofWriter) -> None:
+        if self._fsync is not None:
+            return  # The disk is slow; never queue a second one behind it.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            aof.fsync()
+            return
+        self._fsync = loop.run_in_executor(None, aof.fsync)
+        self._fsync.add_done_callback(self._fsync_done)
+
+    def _fsync_done(self, fut: asyncio.Future[None]) -> None:
+        self._fsync = None
+        if not fut.cancelled() and (e := fut.exception()) is not None:
+            log.warning("fsync of the AOF failed: %s", e)
+
+    def _aof_cron(self) -> None:
+        aof = self.aof
+        if aof is None:
+            return
+        # Retries after a failure, and writes DELs from active expiry.
+        self.flush_aof()
+        if (
+            self.engine.config.appendfsync == "everysec"
+            and aof.unsynced
+            and time.monotonic() - aof.last_fsync >= 1.0
+        ):
+            self._fsync_in_background(aof)
+
+    async def _close_aof(self) -> None:
+        aof = self.aof
+        if aof is None:
+            return
+        if self._fsync is not None:
+            await asyncio.wait([self._fsync])
+        self.flush_aof()
+        try:
+            aof.fsync()
+        except OSError as e:
+            log.warning("final fsync of %s failed: %s", aof.path, e)
+        aof.close()
+        self.aof = None
+
     # -- scheduling -----------------------------------------------------------
 
     def cron(self) -> None:
-        """Start a BGSAVE when a save point is reached."""
+        """AOF writes and fsyncs, and BGSAVE when a save point is reached."""
+        self._aof_cron()
         if self.bgsave_in_progress or self._stopping:
             return
         changes = self.changes_since_save
@@ -211,9 +345,10 @@ class Persistence:
                 return
 
     async def shutdown(self) -> None:
-        """Stop background work, then save if save points are configured."""
+        """Stop background work, sync the AOF and save if so configured."""
         self._stopping = True
         await self.wait_bgsave()
+        await self._close_aof()
         if self.engine.config.save_points:
             # A failure is already logged; shut down regardless, as Redis does
             # when asked to.
@@ -229,4 +364,9 @@ class Persistence:
             ("rdb_last_bgsave_status", "ok" if self.last_bgsave_ok else "err"),
             ("rdb_last_bgsave_time_sec", self.last_bgsave_seconds),
             ("rdb_saves", self.saves),
+            ("aof_enabled", int(self.aof is not None)),
+            ("aof_last_write_status", "err" if self.aof_error else "ok"),
+            ("aof_current_size", self.aof.size if self.aof else 0),
+            ("aof_base_size", self.aof_base_size),
+            ("aof_buffer_length", self.aof.pending if self.aof else 0),
         ]

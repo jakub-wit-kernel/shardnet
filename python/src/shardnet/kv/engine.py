@@ -100,6 +100,8 @@ class Engine(KeyspaceEvents):
         self.evictor = Evictor(self.keyspace, self._evicted)
         # True while EXEC runs queued commands: blocking commands must not block.
         self.in_exec = False
+        # True while the AOF is replayed: memory limits do not apply.
+        self.loading = False
         # (db, key) -> sessions WATCHing it.
         self.watchers: dict[tuple[int, bytes], set[Session]] = {}
         self._propagate_as: list[list[bytes]] | None = None
@@ -150,7 +152,22 @@ class Engine(KeyspaceEvents):
                     "context"
                 ),
             )
-        if self.config.maxmemory and not self.free_memory() and "denyoom" in spec.flags:
+        if spec.is_write and self.persistence.aof_error:
+            return self._reject(
+                session,
+                ReplyError(
+                    "MISCONF Errors writing to the AOF file: "
+                    + self.persistence.aof_error
+                ),
+            )
+        if (
+            self.config.maxmemory
+            and not self.loading
+            # Evict before every command, as Redis does; refuse only those
+            # that may grow the dataset.
+            and not self.free_memory()
+            and "denyoom" in spec.flags
+        ):
             return self._reject(
                 session,
                 ReplyError("OOM command not allowed when used memory > 'maxmemory'."),
@@ -219,6 +236,10 @@ class Engine(KeyspaceEvents):
     def propagate(self, db_index: int, commands: list[list[bytes]]) -> None:
         for sink in self.propagators:
             sink(db_index, commands)
+
+    def before_reply(self) -> None:
+        """Called before replies are sent: make logged writes durable first."""
+        self.persistence.flush_aof()
 
     # -- configuration ------------------------------------------------------
 

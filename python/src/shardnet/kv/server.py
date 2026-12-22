@@ -158,6 +158,7 @@ class Connection(asyncio.Protocol):
 
     def _flush(self) -> None:
         if self._pending and self.transport is not None:
+            self.engine.before_reply()
             data = b"".join(self._pending)
             self._pending.clear()
             if not self.transport.is_closing():
@@ -216,6 +217,8 @@ class KVServer:
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
+        # Load before listening: clients must never see a partial dataset.
+        self.engine.persistence.start()
         sock = bind_tcp(self.config.host, self.config.port)
         self.port = sock.getsockname()[1]
         self._server = await loop.create_server(lambda: Connection(self), sock=sock)
@@ -254,3 +257,4 @@ class KVServer:
             conn.abort()
         if self._server is not None:
             await self._server.wait_closed()
+        await self.engine.persistence.shutdown()

@@ -145,6 +145,14 @@ class KVConfig:
     dbfilename: str = "dump.snkv"
     # "<seconds> <changes> ...": BGSAVE when that many changes are that old.
     save: str = ""
+    # Log every write to the append-only file, and fsync it this often.
+    appendonly: bool = False
+    appendfilename: str = "appendonly.aof"
+    appendfsync: Literal["always", "everysec", "no"] = "everysec"
+    # Rewrite the AOF once it grew this many percent over its size after
+    # the last rewrite, if it is at least the minimum size; 0 disables.
+    auto_aof_rewrite_percentage: int = 100
+    auto_aof_rewrite_min_size: int = size_field(64 * 1024 * 1024)
     output_limits: dict[str, OutputLimit] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -167,14 +175,18 @@ class KVConfig:
             raise ValueError("maxclients must be at least 1")
         if self.proto_max_bulk_len < 1024 * 1024:
             raise ValueError("proto_max_bulk_len must be at least 1MiB")
-        if not self.dbfilename or "/" in self.dbfilename:
-            raise ValueError("dbfilename can't be a path, just a filename")
+        for name in ("dbfilename", "appendfilename"):
+            value = getattr(self, name)
+            if not value or "/" in value:
+                raise ValueError(f"{name} can't be a path, just a filename")
+        if self.auto_aof_rewrite_percentage < 0:
+            raise ValueError("auto_aof_rewrite_percentage must be >= 0")
         self.output_limits = parse_output_limits(self.client_output_buffer_limit)
         self.save_points = parse_save_points(self.save)
 
 
 # Settings that only take effect at startup.
-_IMMUTABLE = frozenset({"host", "port", "databases", "dir"})
+_IMMUTABLE = frozenset({"host", "port", "databases", "dir", "appendfilename"})
 _RENAMED = {"host": "bind"}
 
 

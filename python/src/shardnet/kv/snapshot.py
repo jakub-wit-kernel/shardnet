@@ -185,6 +185,8 @@ class SnapshotJob:
         self._selected = False
         self.keys_written = 0
         self.keys_preserved = 0
+        # The database of the last select() emitted; -1 before the first.
+        self.last_selected = -1
 
     @property
     def done(self) -> bool:
@@ -236,6 +238,7 @@ class SnapshotJob:
             if not self._selected:
                 out.append(self.fmt.select(self._db))
                 self._selected = True
+                self.last_selected = self._db
             out.append(data)
             self.keys_written += 1
         return b"".join(out)
