@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
+import sys
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from shardnet.mq import messages as m
 from shardnet.mq.codec import Frame, FrameDecoder, encode_frame
@@ -93,3 +96,43 @@ class RawConnection:
         self.writer.close()
         with contextlib.suppress(ConnectionError, OSError):
             await self.writer.wait_closed()
+
+
+class Server:
+    """A ``shardnet mq serve`` subprocess."""
+
+    def __init__(self, proc: asyncio.subprocess.Process, port: int) -> None:
+        self.proc = proc
+        self.port = port
+        self.bootstrap = f"127.0.0.1:{port}"
+
+    async def terminate(self) -> int:
+        if self.proc.returncode is None:
+            self.proc.send_signal(signal.SIGTERM)
+        async with asyncio.timeout(10):
+            return await self.proc.wait()
+
+
+async def start_server(data: Path, *extra: str) -> Server:
+    """Run ``serve`` on port 0 and wait for its ``listening`` line."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "shardnet",
+        "mq",
+        "--log-level",
+        "warn",
+        "serve",
+        "--port",
+        "0",
+        "--data",
+        str(data),
+        *extra,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    async with asyncio.timeout(10):
+        line = (await proc.stdout.readline()).decode().strip()
+    assert line.startswith("listening mq="), line
+    return Server(proc, int(line.split("=", 1)[1]))

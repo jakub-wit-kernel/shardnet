@@ -16,7 +16,7 @@ from shardnet.mq import cli
 from shardnet.mq.admin import Admin
 from shardnet.mq.errors import MQError
 
-from .helpers import wait_for_async
+from .helpers import Server, start_server, wait_for_async
 
 
 async def run(
@@ -37,43 +37,6 @@ async def run(
         out, err = await proc.communicate(stdin)
     assert proc.returncode is not None
     return proc.returncode, out.decode(), err.decode()
-
-
-class Server:
-    def __init__(self, proc: asyncio.subprocess.Process, port: int) -> None:
-        self.proc = proc
-        self.port = port
-        self.bootstrap = f"127.0.0.1:{port}"
-
-    async def terminate(self) -> int:
-        if self.proc.returncode is None:
-            self.proc.send_signal(signal.SIGTERM)
-        async with asyncio.timeout(10):
-            return await self.proc.wait()
-
-
-async def start_server(data: Path, *extra: str) -> Server:
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "shardnet",
-        "mq",
-        "--log-level",
-        "warn",
-        "serve",
-        "--port",
-        "0",
-        "--data",
-        str(data),
-        *extra,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    assert proc.stdout is not None
-    async with asyncio.timeout(10):
-        line = (await proc.stdout.readline()).decode().strip()
-    assert line.startswith("listening mq="), line
-    return Server(proc, int(line.split("=", 1)[1]))
 
 
 @pytest.fixture
