@@ -29,6 +29,7 @@ from .blocking import BlockingManager
 from .config import KVConfig
 from .db import Clock, Database, Keyspace, KeyspaceEvents
 from .errors import arity_error
+from .expire import ActiveExpirer
 from .pubsub import PubSubHub
 from .registry import COMMANDS, CommandSpec
 from .resp import ReplyError, SimpleString
@@ -91,6 +92,7 @@ class Engine(KeyspaceEvents):
         self.propagators: list[Propagator] = []
         self.pubsub = PubSubHub()
         self.blocking = BlockingManager(self)
+        self.expirer = ActiveExpirer(self.keyspace)
         # True while EXEC runs queued commands: blocking commands must not block.
         self.in_exec = False
         # (db, key) -> sessions WATCHing it.
@@ -280,6 +282,10 @@ class Engine(KeyspaceEvents):
         self._close_idle_clients()
         # Backstop for the per-waiter timers the server arms.
         self.blocking.expire_due()
+        # A quarter of the cron period, more with higher effort, like Redis.
+        effort = self.config.active_expire_effort
+        budget = (0.25 + 0.05 * (effort - 1)) / self.config.hz
+        self.expirer.cycle(budget, effort)
         for db in self.keyspace.dbs:
             # Finish table resizes that no write is driving forward.
             if db.data.is_rehashing:

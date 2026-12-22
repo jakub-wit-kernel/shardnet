@@ -86,6 +86,8 @@ class KVConfig:
     # Server cron frequency: active expiry, client timeouts, rehashing.
     hz: int = 10
     maxclients: int = 10000
+    # 1-10: how hard active expiry works to reclaim expired keys.
+    active_expire_effort: int = 1
     # Close clients idle for this long; 0 disables.
     timeout: float = duration_field(0.0)
     # Largest bulk string a client may send.
@@ -103,6 +105,8 @@ class KVConfig:
             raise ValueError("port must be between 0 and 65535")
         if not 1 <= self.hz <= 500:
             raise ValueError("hz must be between 1 and 500")
+        if not 1 <= self.active_expire_effort <= 10:
+            raise ValueError("active_expire_effort must be between 1 and 10")
         if self.maxclients < 1:
             raise ValueError("maxclients must be at least 1")
         if self.proto_max_bulk_len < 1024 * 1024:
