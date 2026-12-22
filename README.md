@@ -8,6 +8,13 @@ high-concurrency network servers on Linux. It comes with an echo server
 (`snserver`) and a pipelined load generator (`snbench`) that reports latency
 percentiles.
 
+The repository also holds **[shardnet for Python](python/README.md)**:
+pure-Python asyncio services built in the same share-nothing style. The
+`shardnet` command runs a sharded echo server, an HTTP/1.1 and WebSocket
+server, an API gateway, a Redis-protocol key-value store, a message
+broker, a DNS server, and a load generator that can also drive the C
+server.
+
 The design is **share-nothing**. Each worker thread owns an epoll loop and
 its own `SO_REUSEPORT` TCP and UDP sockets, and the kernel spreads
 connections across workers. A connection lives on one thread for its whole
@@ -143,11 +150,13 @@ coordinated omission. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.
 | Suite | What it covers |
 |---|---|
 | `test_buf`, `test_pool`, `test_hist` | buffer compaction and growth, pool exhaustion and reuse, histogram bucket math and percentile error < 1/32 against exact sorting |
-| `test_server` (16 cases) | echo of 8 MiB with partial writes; 256 concurrent connections spread over workers; backpressure bound; idle timeout; connection limit; half-close flush; partial input consumption; input limit; close-after-reply; graceful and deadline-forced shutdown; UDP echo and oversize drop; config validation; port conflict |
+| `test_server` (17 cases) | echo of 8 MiB with partial writes; 256 concurrent connections spread over workers; backpressure bound; idle timeout; connection limit; half-close flush; partial input consumption; input limit; close-after-reply; on_close cannot re-enter close; graceful and deadline-forced shutdown; UDP echo and oversize drop; config validation, including size bounds; port conflict |
 | `e2e_bench` | real `snserver` process + `snbench` over TCP and UDP, then a SIGTERM drain |
 
 All suites run under **ASan+UBSan**, **ThreadSanitizer** and **valgrind**
-with gcc and clang, plus **clang-tidy**, in CI.
+with gcc and clang, plus **clang-tidy**, in CI. The Python package has its
+own jobs: ruff, `mypy --strict`, pytest on Python 3.11 to 3.13 with
+coverage, and a wheel build. See [python/README.md](python/README.md).
 
 ## Layout
 
@@ -158,6 +167,7 @@ apps/               snserver (echo server), snbench (load generator)
 tests/              unit and integration tests (TAP output)
 scripts/            e2e.sh, bench.sh, idle_memory.py
 docs/               ARCHITECTURE.md
+python/             shardnet for Python: asyncio services, tests, guides
 ```
 
 ## License
