@@ -20,11 +20,16 @@ from enum import IntEnum
 
 from .codec import FLAG_ERROR, FLAG_RESPONSE, Frame
 from .errors import ErrorCode, MQError
-from .schema import INT16, INT32, INT64, NSTRING, STRING, Struct, field
+from .schema import BYTES, INT16, INT32, INT64, NSTRING, STRING, Struct, field
 from .wire import DecodeError
 
 __all__ = [
+    "ACKS_ALL",
+    "ACKS_LEADER",
+    "ACKS_NONE",
     "APIS",
+    "EARLIEST_TIMESTAMP",
+    "LATEST_TIMESTAMP",
     "ApiKey",
     "ApiSpec",
     "ApiVersionsRequest",
@@ -34,10 +39,16 @@ __all__ = [
     "DeleteTopicsRequest",
     "DeleteTopicsResponse",
     "ErrorBody",
+    "FetchRequest",
+    "FetchResponse",
+    "ListOffsetsRequest",
+    "ListOffsetsResponse",
     "ListTopicsRequest",
     "ListTopicsResponse",
     "MetadataRequest",
     "MetadataResponse",
+    "ProduceRequest",
+    "ProduceResponse",
     "decode_request",
     "decode_response",
     "encode_request",
@@ -52,6 +63,9 @@ class ApiKey(IntEnum):
     CREATE_TOPICS = 2
     DELETE_TOPICS = 3
     LIST_TOPICS = 4
+    PRODUCE = 5
+    FETCH = 6
+    LIST_OFFSETS = 7
 
 
 @dataclass
@@ -180,6 +194,154 @@ class ListTopicsResponse(Struct):
     topics: Sequence[TopicListing] = field(TopicListing, array=True)
 
 
+# -- PRODUCE -----------------------------------------------------------------
+
+ACKS_NONE = 0
+ACKS_LEADER = 1
+ACKS_ALL = -1
+
+
+@dataclass
+class ProducePartition(Struct):
+    partition: int = field(INT32)
+    records: bytes = field(BYTES)
+
+
+@dataclass
+class ProduceTopic(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[ProducePartition] = field(ProducePartition, array=True)
+
+
+@dataclass
+class ProduceRequest(Struct):
+    """``records`` hold one or more record batches.
+
+    ``acks``: 0 sends no response, 1 answers once the batch is in the log,
+    -1 answers once it is also on stable storage.
+    """
+
+    acks: int = field(INT16)
+    timeout_ms: int = field(INT32)
+    topics: Sequence[ProduceTopic] = field(ProduceTopic, array=True)
+
+
+@dataclass
+class ProducePartitionResult(Struct):
+    partition: int = field(INT32)
+    error: int = field(INT16)
+    base_offset: int = field(INT64, default=-1)
+    log_start_offset: int = field(INT64, default=-1)
+
+
+@dataclass
+class ProduceTopicResult(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[ProducePartitionResult] = field(
+        ProducePartitionResult, array=True
+    )
+
+
+@dataclass
+class ProduceResponse(Struct):
+    topics: Sequence[ProduceTopicResult] = field(ProduceTopicResult, array=True)
+
+
+# -- FETCH -------------------------------------------------------------------
+
+
+@dataclass
+class FetchPartition(Struct):
+    partition: int = field(INT32)
+    fetch_offset: int = field(INT64)
+    max_bytes: int = field(INT32)
+
+
+@dataclass
+class FetchTopic(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[FetchPartition] = field(FetchPartition, array=True)
+
+
+@dataclass
+class FetchRequest(Struct):
+    """Long-poll: wait up to ``max_wait_ms`` for ``min_bytes`` of data."""
+
+    max_wait_ms: int = field(INT32)
+    min_bytes: int = field(INT32)
+    max_bytes: int = field(INT32)
+    topics: Sequence[FetchTopic] = field(FetchTopic, array=True)
+
+
+@dataclass
+class FetchPartitionResult(Struct):
+    """Version 1 adds the log start offset, so a consumer that fell off
+    the old end of the log can tell where to resume."""
+
+    partition: int = field(INT32)
+    error: int = field(INT16)
+    high_watermark: int = field(INT64)
+    log_start_offset: int = field(INT64, since=1, default=-1)
+    records: bytes = field(BYTES, default=b"")
+
+
+@dataclass
+class FetchTopicResult(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[FetchPartitionResult] = field(FetchPartitionResult, array=True)
+
+
+@dataclass
+class FetchResponse(Struct):
+    topics: Sequence[FetchTopicResult] = field(FetchTopicResult, array=True)
+
+
+# -- LIST_OFFSETS ------------------------------------------------------------
+
+EARLIEST_TIMESTAMP = -2
+LATEST_TIMESTAMP = -1
+
+
+@dataclass
+class ListOffsetsPartition(Struct):
+    """``timestamp``: -2 for the log start, -1 for the high watermark, or
+    milliseconds for the first offset whose batch is at least that new."""
+
+    partition: int = field(INT32)
+    timestamp: int = field(INT64)
+
+
+@dataclass
+class ListOffsetsTopic(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[ListOffsetsPartition] = field(ListOffsetsPartition, array=True)
+
+
+@dataclass
+class ListOffsetsRequest(Struct):
+    topics: Sequence[ListOffsetsTopic] = field(ListOffsetsTopic, array=True)
+
+
+@dataclass
+class ListOffsetsPartitionResult(Struct):
+    partition: int = field(INT32)
+    error: int = field(INT16)
+    offset: int = field(INT64, default=-1)
+
+
+@dataclass
+class ListOffsetsTopicResult(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[ListOffsetsPartitionResult] = field(
+        ListOffsetsPartitionResult, array=True
+    )
+
+
+@dataclass
+class ListOffsetsResponse(Struct):
+    topics: Sequence[ListOffsetsTopicResult] = field(ListOffsetsTopicResult, array=True)
+
+
 # -- registry and frame helpers --------------------------------------------
 
 
@@ -200,6 +362,9 @@ APIS: dict[ApiKey, ApiSpec] = {
         ApiSpec(ApiKey.CREATE_TOPICS, CreateTopicsRequest, CreateTopicsResponse),
         ApiSpec(ApiKey.DELETE_TOPICS, DeleteTopicsRequest, DeleteTopicsResponse),
         ApiSpec(ApiKey.LIST_TOPICS, ListTopicsRequest, ListTopicsResponse),
+        ApiSpec(ApiKey.PRODUCE, ProduceRequest, ProduceResponse),
+        ApiSpec(ApiKey.FETCH, FetchRequest, FetchResponse, max_version=1),
+        ApiSpec(ApiKey.LIST_OFFSETS, ListOffsetsRequest, ListOffsetsResponse),
     )
 }
 

@@ -44,6 +44,35 @@ SAMPLES: list[tuple[m.ApiKey, Struct, Struct]] = [
             ]
         ),
     ),
+    (
+        m.ApiKey.PRODUCE,
+        m.ProduceRequest(
+            m.ACKS_ALL,
+            1000,
+            [m.ProduceTopic("t", [m.ProducePartition(0, b"batch-bytes")])],
+        ),
+        m.ProduceResponse(
+            [m.ProduceTopicResult("t", [m.ProducePartitionResult(0, 0, 42, 0)])]
+        ),
+    ),
+    (
+        m.ApiKey.FETCH,
+        m.FetchRequest(
+            500, 1, 1 << 20, [m.FetchTopic("t", [m.FetchPartition(1, 10, 4096)])]
+        ),
+        m.FetchResponse(
+            [m.FetchTopicResult("t", [m.FetchPartitionResult(1, 0, 20, 5, b"data")])]
+        ),
+    ),
+    (
+        m.ApiKey.LIST_OFFSETS,
+        m.ListOffsetsRequest(
+            [m.ListOffsetsTopic("t", [m.ListOffsetsPartition(0, m.EARLIEST_TIMESTAMP)])]
+        ),
+        m.ListOffsetsResponse(
+            [m.ListOffsetsTopicResult("t", [m.ListOffsetsPartitionResult(0, 0, 7)])]
+        ),
+    ),
 ]
 
 
@@ -119,3 +148,16 @@ def test_garbled_response_is_corrupt_message() -> None:
     with pytest.raises(MQError) as info:
         m.decode_response(bad, m.APIS[m.ApiKey.METADATA], 0)
     assert info.value.code is ErrorCode.CORRUPT_MESSAGE
+
+
+def test_fetch_v0_omits_log_start_offset() -> None:
+    body = m.FetchResponse(
+        [m.FetchTopicResult("t", [m.FetchPartitionResult(0, 0, 20, 5, b"x")])]
+    )
+    req = m.encode_request(m.ApiKey.FETCH, 0, 1, m.FetchRequest(0, 0, 0, []))
+    v0 = m.decode_response(m.encode_response(req, body), m.APIS[m.ApiKey.FETCH], 0)
+    assert isinstance(v0, m.FetchResponse)
+    part = v0.topics[0].partitions[0]
+    assert part.log_start_offset == -1
+    assert part.records == b"x"
+    assert len(body.to_bytes(0)) == len(body.to_bytes(1)) - 8
