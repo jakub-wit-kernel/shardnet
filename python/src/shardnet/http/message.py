@@ -18,6 +18,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from .cookie import delete_cookie_header, format_set_cookie, parse_cookie_header
 from .errors import HttpError
 from .flow import ByteStream
 from .forms import MultiDict, parse_header_params, parse_urlencoded
@@ -62,6 +63,7 @@ class Request:
         self.max_form_fields = 1000
         self._body_cache: bytes | None = None
         self._query: MultiDict[str] | None = None
+        self._cookies: dict[str, str] | None = None
 
     @property
     def host(self) -> str:
@@ -88,6 +90,16 @@ class Request:
                 self.query_string, max_fields=self.max_form_fields
             )
         return self._query
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        """Cookies from every Cookie header (first occurrence wins)."""
+        if self._cookies is None:
+            self._cookies = {}
+            for value in self.headers.getall("cookie"):
+                for name, cookie in parse_cookie_header(value).items():
+                    self._cookies.setdefault(name, cookie)
+        return self._cookies
 
     async def form(self) -> MultiDict[str]:
         """Fields of an ``application/x-www-form-urlencoded`` body."""
@@ -197,6 +209,17 @@ class Response:
         handler sets Content-Length."""
         return cls(
             status=status, headers=headers, content_type=content_type, stream=stream
+        )
+
+    def set_cookie(self, name: str, value: str, **attributes: Any) -> None:
+        """Add a Set-Cookie field; see :func:`.cookie.format_set_cookie`."""
+        self.headers.add("Set-Cookie", format_set_cookie(name, value, **attributes))
+
+    def delete_cookie(
+        self, name: str, *, path: str | None = "/", domain: str | None = None
+    ) -> None:
+        self.headers.add(
+            "Set-Cookie", delete_cookie_header(name, path=path, domain=domain)
         )
 
     @classmethod
