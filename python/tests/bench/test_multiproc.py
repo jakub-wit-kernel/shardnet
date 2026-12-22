@@ -3,11 +3,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
-import subprocess
-import sys
 import time
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 
@@ -15,27 +11,7 @@ from shardnet.bench.multiproc import WorkerError, merge_reports, run_processes
 from shardnet.bench.stats import ErrorKind, Recorder
 from shardnet.bench.workload import Workload
 
-ECHO_SERVER = Path(__file__).with_name("echo_server.py")
 S = 1_000_000_000
-
-
-@pytest.fixture
-def echo_ports() -> Iterator[tuple[int, int]]:
-    """A real echo server process: (tcp_port, udp_port)."""
-    proc = subprocess.Popen(  # noqa: S603 - our own script
-        [sys.executable, str(ECHO_SERVER)],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdout is not None
-        line = proc.stdout.readline().split()
-        assert line[0] == "listening", line
-        ports = dict(p.split("=") for p in line[1:])
-        yield int(ports["tcp"]), int(ports["udp"])
-    finally:
-        proc.terminate()
-        proc.communicate(timeout=10)
 
 
 def report(latencies: list[int], second: int = 0, **errors: int) -> bytes:
