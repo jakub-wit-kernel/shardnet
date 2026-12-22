@@ -37,7 +37,8 @@ file and exits 0.
 stdin, showing a prompt when stdin is a terminal. Arguments use
 redis-cli quoting (`"a b\n"`, `'single'`, `"\x00"`). Replies are formatted
 for humans on a terminal and printed raw when piped (`--raw`/`--no-raw`
-force either). Options: `-h HOST`, `-p PORT`, `-a PASSWORD`, `-n DB`,
+force either); text reports such as INFO and CLIENT LIST are always
+printed as is. Options: `-h HOST`, `-p PORT`, `-a PASSWORD`, `-n DB`,
 `--resp3`, `--timeout SECONDS`. SUBSCRIBE and PSUBSCRIBE print messages
 until Ctrl-C. The exit status is 1 if the command failed.
 

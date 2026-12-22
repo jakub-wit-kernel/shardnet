@@ -151,6 +151,10 @@ async def test_cli_one_shot(server: KVServer) -> None:
     code, out, _ = await run("cli", "-p", port, "--no-raw", "INCR", "k")
     assert code == 1
     assert out == "(error) ERR value is not an integer or out of range\n"
+    code, out, _ = await run("cli", "-p", port, "--no-raw", "INFO", "keyspace")
+    assert out == "# Keyspace\r\ndb0:keys=2,expires=0,avg_ttl=0\r\n\n"
+    code, out, _ = await run("cli", "-p", port, "--no-raw", "CLIENT", "LIST")
+    assert out.startswith("id=")
     code, out, _ = await run(
         "cli", "-p", port, "-n", "3", "--resp3", "--no-raw", "HELLO"
     )

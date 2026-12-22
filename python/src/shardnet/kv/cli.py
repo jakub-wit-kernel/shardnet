@@ -20,7 +20,8 @@ if save points are set) before exiting.
 prints the reply; without one it reads commands from stdin, with a
 prompt when stdin is a terminal. Replies are formatted for humans when
 stdout is a terminal (``1) "a"``, ``(integer) 3``, ``(nil)``) and printed
-raw otherwise; ``--raw`` and ``--no-raw`` force either. SUBSCRIBE and
+raw otherwise; ``--raw`` and ``--no-raw`` force either. Text reports
+(INFO, CLIENT LIST, CLIENT INFO) are always printed as is. SUBSCRIBE and
 PSUBSCRIBE stream messages until interrupted.
 """
 
@@ -219,6 +220,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 # -- cli ----------------------------------------------------------------------
 
 
+def _is_report(argv: list[bytes]) -> bool:
+    """Commands whose reply is a text report, shown as is (as redis-cli does)."""
+    name = argv[0].lower()
+    if name == b"info":
+        return True
+    return (
+        name == b"client" and len(argv) >= 2 and argv[1].lower() in (b"list", b"info")
+    )
+
+
 class _Repl:
     """Runs commands for ``shardnet kv cli`` and prints their replies."""
 
@@ -231,8 +242,8 @@ class _Repl:
         self.db = args.db
         self.raw = args.raw if args.raw is not None else not out.isatty()
 
-    def print(self, value: Any) -> None:
-        self.out.write(render(value, raw=self.raw) + b"\n")
+    def print(self, value: Any, *, raw: bool = False) -> None:
+        self.out.write(render(value, raw=raw or self.raw) + b"\n")
         self.out.flush()
 
     @property
@@ -255,7 +266,7 @@ class _Repl:
                 raise
             # A successful SHUTDOWN has no reply: the server just goes away.
             return True
-        self.print(reply)
+        self.print(reply, raw=_is_report(argv) and not isinstance(reply, ReplyError))
         if name == b"select" and reply == b"OK":
             self.db = int(argv[1])
         return not isinstance(reply, ReplyError)
