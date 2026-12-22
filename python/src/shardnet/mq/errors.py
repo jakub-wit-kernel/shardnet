@@ -43,6 +43,7 @@ class ErrorCode(IntEnum):
     INCONSISTENT_GROUP_PROTOCOL = 25
     GROUP_MAX_SIZE_REACHED = 26
     GROUP_ID_NOT_FOUND = 27
+    GROUP_NOT_EMPTY = 28
     NETWORK_ERROR = 40
 
     @classmethod

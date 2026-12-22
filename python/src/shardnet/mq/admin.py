@@ -191,6 +191,16 @@ class Admin:
             ),
         )
 
+    async def delete_group(self, group_id: str) -> None:
+        """Delete an inactive group and its offsets (``GROUP_NOT_EMPTY``)."""
+        resp = await self.client.call(
+            m.ApiKey.DELETE_GROUPS,
+            m.DeleteGroupsRequest([group_id]),
+            m.DeleteGroupsResponse,
+        )
+        (result,) = resp.groups
+        raise_for_code(result.error, group_id)
+
     async def committed_offsets(self, group_id: str) -> dict[tuple[str, int], int]:
         """Every committed offset of a group."""
         resp = await self.client.call(

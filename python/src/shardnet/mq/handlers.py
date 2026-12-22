@@ -52,6 +52,7 @@ class Handlers:
             m.ApiKey.OFFSET_FETCH: self.offset_fetch,
             m.ApiKey.DESCRIBE_GROUPS: self.describe_groups,
             m.ApiKey.LIST_GROUPS: self.list_groups,
+            m.ApiKey.DELETE_GROUPS: self.delete_groups,
         }
 
     async def api_versions(
@@ -430,3 +431,14 @@ class Handlers:
             ptype = (group.protocol_type if group else None) or ""
             listings.append(m.GroupListing(name, state, ptype))
         return m.ListGroupsResponse(0, listings)
+
+    async def delete_groups(
+        self, req: m.DeleteGroupsRequest, client: ClientInfo, version: int
+    ) -> m.DeleteGroupsResponse:
+        results = [
+            m.GroupResult(
+                group_id, int(await self.broker.groups.delete_group(group_id))
+            )
+            for group_id in req.groups
+        ]
+        return m.DeleteGroupsResponse(results)

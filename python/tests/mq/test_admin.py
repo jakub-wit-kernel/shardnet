@@ -57,3 +57,14 @@ async def test_groups(broker: Broker) -> None:
         assert err.value.code is ErrorCode.GROUP_ID_NOT_FOUND
         with pytest.raises(MQError):
             await admin.committed_offsets("")
+
+
+async def test_delete_group(broker: Broker) -> None:
+    broker.topics.create("t", 1)
+    await broker.groups.commit_offsets("old", -1, "", [("t", 0, 3, None)])
+    async with Admin(f"127.0.0.1:{broker.port}") as admin:
+        await admin.delete_group("old")
+        assert await admin.list_groups() == []
+        with pytest.raises(MQError) as info:
+            await admin.delete_group("old")
+        assert info.value.code is ErrorCode.GROUP_ID_NOT_FOUND

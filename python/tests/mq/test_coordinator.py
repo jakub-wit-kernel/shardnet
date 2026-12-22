@@ -436,3 +436,17 @@ def test_illegal_transition_is_a_bug() -> None:
     group = Group("g")
     with pytest.raises(RuntimeError, match="Empty -> Stable"):
         group.transition(GroupState.STABLE)
+
+
+async def test_delete_group(coord: GroupCoordinator) -> None:
+    a = await stable_member(coord)
+    await coord.commit_offsets("g", 1, a.member_id, [("t", 0, 5, None)])
+    assert await coord.delete_group("g") is ErrorCode.GROUP_NOT_EMPTY
+    coord.leave("g", a.member_id)
+    assert await coord.delete_group("g") is ErrorCode.NONE
+    assert coord.describe("g") is None
+    assert coord.fetch_offsets("g", None) == {}
+    assert await coord.delete_group("g") is ErrorCode.GROUP_ID_NOT_FOUND
+    await coord.commit_offsets("solo", -1, "", [("t", 1, 3, None)])
+    coord.groups.clear()  # offsets only, as after a restart
+    assert await coord.delete_group("solo") is ErrorCode.NONE

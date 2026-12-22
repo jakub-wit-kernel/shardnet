@@ -11,6 +11,7 @@ Commands::
     shardnet mq consume TOPIC [--group G] [--from-beginning] [--max N]
     shardnet mq groups list
     shardnet mq groups describe GROUP
+    shardnet mq groups delete GROUP
 
 Client commands find the broker through ``--bootstrap`` (default
 ``$SHARDNET_MQ_BOOTSTRAP`` or ``127.0.0.1:7092``). ``serve`` settings come
@@ -152,8 +153,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     describe.add_argument("group")
     describe.set_defaults(func=_cmd_groups_describe)
+    group_delete = group_cmds.add_parser(
+        "delete", help="delete an inactive group and its committed offsets"
+    )
+    group_delete.add_argument("group")
+    group_delete.set_defaults(func=_cmd_groups_delete)
 
-    for p in (create, listing, delete, produce, consume, group_list, describe):
+    for p in (
+        create,
+        listing,
+        delete,
+        produce,
+        consume,
+        group_list,
+        describe,
+        group_delete,
+    ):
         _add_bootstrap(p)
     return parser
 
@@ -374,6 +389,13 @@ async def _groups_describe(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _groups_delete(args: argparse.Namespace) -> int:
+    async with Admin(_bootstrap(args)) as admin:
+        await admin.delete_group(args.group)
+    print(f"deleted group {args.group}")
+    return 0
+
+
 def _client_command(
     run: Callable[[argparse.Namespace], Coroutine[Any, Any, int]],
 ) -> Callable[[argparse.Namespace], int]:
@@ -396,6 +418,7 @@ _cmd_produce = _client_command(_produce)
 _cmd_consume = _client_command(_consume)
 _cmd_groups_list = _client_command(_groups_list)
 _cmd_groups_describe = _client_command(_groups_describe)
+_cmd_groups_delete = _client_command(_groups_delete)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -146,6 +146,11 @@ SAMPLES: list[tuple[m.ApiKey, Struct, Struct]] = [
         m.ListGroupsRequest(),
         m.ListGroupsResponse(0, [m.GroupListing("g", "Stable", "consumer")]),
     ),
+    (
+        m.ApiKey.DELETE_GROUPS,
+        m.DeleteGroupsRequest(["g", "h"]),
+        m.DeleteGroupsResponse([m.GroupResult("g", 0), m.GroupResult("h", 28)]),
+    ),
 ]
 
 

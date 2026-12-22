@@ -288,3 +288,8 @@ async def test_groups_list_and_describe_with_lag(server: Server) -> None:
     code, _, err = await run("groups", "describe", "nobody", *b)
     assert code == 1
     assert "GROUP_ID_NOT_FOUND" in err
+
+    code, out, _ = await run("groups", "delete", "workers", *b)
+    assert (code, out.strip()) == (0, "deleted group workers")
+    code, out, _ = await run("groups", "list", *b)
+    assert out.splitlines()[1:] == []

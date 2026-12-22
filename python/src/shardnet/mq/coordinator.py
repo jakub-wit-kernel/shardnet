@@ -520,6 +520,25 @@ class GroupCoordinator:
             return dict(self.store.group_offsets(group_id))
         return {(t, p): self.store.get(group_id, t, p) for t, p in partitions}
 
+    async def delete_group(self, group_id: str) -> ErrorCode:
+        """Forget a group without members, including its committed offsets."""
+        group = self.groups.get(group_id)
+        if group is not None and group.members:
+            return ErrorCode.GROUP_NOT_EMPTY
+        if group is None and not self.store.group_offsets(group_id):
+            return ErrorCode.GROUP_ID_NOT_FOUND
+        async with self._store_lock:
+            try:
+                await asyncio.to_thread(self.store.delete_group, group_id)
+            except OSError as e:
+                log.warning("deleting offsets of %s failed: %s", group_id, e)
+                return ErrorCode.STORAGE_ERROR
+        group = self.groups.pop(group_id, None)
+        if group is not None:
+            group.transition(GroupState.DEAD)
+        log.info("group %s deleted", group_id)
+        return ErrorCode.NONE
+
     async def topic_deleted(self, topic: str) -> None:
         async with self._store_lock:
             await asyncio.to_thread(self.store.delete_topic, topic)

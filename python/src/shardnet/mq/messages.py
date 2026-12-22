@@ -36,6 +36,8 @@ __all__ = [
     "ApiVersionsResponse",
     "CreateTopicsRequest",
     "CreateTopicsResponse",
+    "DeleteGroupsRequest",
+    "DeleteGroupsResponse",
     "DeleteTopicsRequest",
     "DeleteTopicsResponse",
     "DescribeGroupsRequest",
@@ -90,6 +92,7 @@ class ApiKey(IntEnum):
     OFFSET_FETCH = 13
     DESCRIBE_GROUPS = 14
     LIST_GROUPS = 15
+    DELETE_GROUPS = 16
 
 
 @dataclass
@@ -603,6 +606,24 @@ class ListGroupsResponse(Struct):
     groups: Sequence[GroupListing] = field(GroupListing, array=True)
 
 
+@dataclass
+class DeleteGroupsRequest(Struct):
+    """Remove groups without active members, with their committed offsets."""
+
+    groups: Sequence[str] = field(STRING, array=True)
+
+
+@dataclass
+class GroupResult(Struct):
+    group_id: str = field(STRING)
+    error: int = field(INT16)
+
+
+@dataclass
+class DeleteGroupsResponse(Struct):
+    groups: Sequence[GroupResult] = field(GroupResult, array=True)
+
+
 # -- registry and frame helpers --------------------------------------------
 
 
@@ -634,6 +655,7 @@ APIS: dict[ApiKey, ApiSpec] = {
         ApiSpec(ApiKey.OFFSET_FETCH, OffsetFetchRequest, OffsetFetchResponse),
         ApiSpec(ApiKey.DESCRIBE_GROUPS, DescribeGroupsRequest, DescribeGroupsResponse),
         ApiSpec(ApiKey.LIST_GROUPS, ListGroupsRequest, ListGroupsResponse),
+        ApiSpec(ApiKey.DELETE_GROUPS, DeleteGroupsRequest, DeleteGroupsResponse),
     )
 }
 
