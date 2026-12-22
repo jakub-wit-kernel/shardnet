@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from shardnet.common.errors import ProtocolError, ShardnetError
 
-__all__ = ["DnsError", "TextError", "WireError"]
+__all__ = ["DnsError", "TextError", "WireError", "ZoneSyntaxError"]
 
 
 class DnsError(ShardnetError):
@@ -23,3 +23,13 @@ class WireError(DnsError, ProtocolError):
 
 class TextError(DnsError, ValueError):
     """Presentation-format text (a name, a record, a zone line) is invalid."""
+
+
+class ZoneSyntaxError(TextError):
+    """A zone file is malformed; carries the file name and line number."""
+
+    def __init__(self, source: str, line: int, message: str) -> None:
+        super().__init__(f"{source}:{line}: {message}")
+        self.source = source
+        self.line = line
+        self.message = message
