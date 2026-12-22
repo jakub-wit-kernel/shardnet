@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Typed settings for topics and the broker.
+"""Typed settings for topics, consumer groups and the broker.
 
 :class:`TopicConfig` holds the per-topic storage settings. The broker's
 ``[topic_defaults]`` table provides the defaults, and a topic can
@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import enum
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from shardnet.common.config import build, duration_field, merge, size_field, to_dict
 
-__all__ = ["FsyncPolicy", "GroupConfig", "TopicConfig"]
+from .codec import DEFAULT_MAX_FRAME_BYTES
+
+__all__ = ["BrokerConfig", "FsyncPolicy", "GroupConfig", "TopicConfig"]
 
 _DAY = 86400.0
 
@@ -102,3 +105,48 @@ class GroupConfig:
             raise ValueError("check_interval must be positive")
         if self.offsets_compact_entries < 1:
             raise ValueError("offsets_compact_entries must be at least 1")
+
+
+DEFAULT_PORT = 7092
+
+
+@dataclass(frozen=True)
+class BrokerConfig:
+    """Everything ``shardnet mq serve`` can be configured with.
+
+    In TOML the nested settings are the ``[topic_defaults]`` and
+    ``[groups]`` tables.
+    """
+
+    host: str = "127.0.0.1"
+    port: int = DEFAULT_PORT
+    data_dir: Path = Path("mq-data")
+    max_connections: int = 1024
+    # Requests a client may pipeline on one connection before the broker
+    # stops reading from it until a response has been sent.
+    max_inflight: int = 32
+    max_frame_bytes: int = size_field(DEFAULT_MAX_FRAME_BYTES)
+    idle_timeout: float = duration_field(600.0)
+    max_fetch_wait: float = duration_field(30.0)
+    maintenance_interval: float = duration_field(1.0)
+    max_partitions: int = 1024
+    topic_defaults: TopicConfig = field(default_factory=TopicConfig)
+    groups: GroupConfig = field(default_factory=GroupConfig)
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.port <= 65535:
+            raise ValueError("port must be in [0, 65535]")
+        if self.max_connections < 1:
+            raise ValueError("max_connections must be at least 1")
+        if self.max_inflight < 1:
+            raise ValueError("max_inflight must be at least 1")
+        if self.max_frame_bytes < 1024:
+            raise ValueError("max_frame_bytes must be at least 1KiB")
+        if self.topic_defaults.max_batch_bytes > self.max_frame_bytes - 1024:
+            raise ValueError(
+                "topic_defaults.max_batch_bytes must leave 1KiB of max_frame_bytes"
+            )
+        if self.idle_timeout <= 0 or self.maintenance_interval <= 0:
+            raise ValueError("idle_timeout and maintenance_interval must be positive")
+        if self.max_partitions < 1:
+            raise ValueError("max_partitions must be at least 1")
