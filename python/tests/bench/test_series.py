@@ -113,3 +113,13 @@ def test_summary_of_a_missing_second_is_zero() -> None:
     assert ts.summary(0).rps == 1
     empty = ts.summary(5)
     assert (empty.second, empty.rps, empty.p99_us, empty.errors) == (5, 0, 0, 0)
+
+
+def test_losses_are_counted_per_second_and_merge() -> None:
+    a, b = TimeSeries(), TimeSeries()
+    a.record_lost(S + 1, 2)
+    b.record_lost(S, 1)
+    a.merge(b)
+    assert a[1].lost == 3
+    assert a.summary(1).lost == 3
+    assert TimeSeries.from_dict(a.to_dict())[1].lost == 3

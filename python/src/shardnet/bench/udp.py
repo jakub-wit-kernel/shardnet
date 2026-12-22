@@ -81,7 +81,7 @@ class DatagramConn(asyncio.DatagramProtocol):
             return
         for tag in lost:
             del self._pending[tag]
-        self._recorder.record_lost(len(lost))
+        self._recorder.record_lost(len(lost), now_ns)
         self._listener.on_capacity(self, len(lost))
 
     def close(self) -> None:

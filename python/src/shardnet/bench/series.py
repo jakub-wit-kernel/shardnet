@@ -35,10 +35,12 @@ class Slot:
     errors: int = 0
     bytes: int = 0
     hist: Histogram = field(default_factory=Histogram)
+    lost: int = 0
 
     def merge(self, other: Slot) -> None:
         self.requests += other.requests
         self.errors += other.errors
+        self.lost += other.lost
         self.bytes += other.bytes
         self.hist.merge(other.hist)
 
@@ -48,6 +50,7 @@ class Slot:
             "errors": self.errors,
             "bytes": self.bytes,
             "hist": self.hist.to_dict(),
+            "lost": self.lost,
         }
 
     @classmethod
@@ -57,6 +60,7 @@ class Slot:
             errors=int(data.get("errors", 0)),
             bytes=int(data.get("bytes", 0)),
             hist=Histogram.from_dict(data.get("hist", {})),
+            lost=int(data.get("lost", 0)),
         )
 
 
@@ -70,6 +74,7 @@ class SlotSummary:
     p99_us: float
     errors: int
     mbps: float
+    lost: int = 0
 
 
 class TimeSeries:
@@ -99,6 +104,9 @@ class TimeSeries:
 
     def record_error(self, offset_ns: int) -> None:
         self.slot_at(offset_ns).errors += 1
+
+    def record_lost(self, offset_ns: int, count: int = 1) -> None:
+        self.slot_at(offset_ns).lost += count
 
     def record_bytes(self, offset_ns: int, nbytes: int) -> None:
         self.slot_at(offset_ns).bytes += nbytes
@@ -130,6 +138,7 @@ class TimeSeries:
             p99_us=s.hist.percentile(99) / 1e3,
             errors=s.errors,
             mbps=s.bytes / 1e6,
+            lost=s.lost,
         )
 
     def summaries(self) -> list[SlotSummary]:

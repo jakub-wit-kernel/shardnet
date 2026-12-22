@@ -124,9 +124,11 @@ class Recorder:
         reconnects during the warm-up also tell of a struggling server."""
         self.connects += 1
 
-    def record_lost(self, count: int = 1) -> None:
+    def record_lost(self, count: int = 1, now_ns: int | None = None) -> None:
         if self.phase is Phase.MEASURE:
+            now = self._clock() if now_ns is None else now_ns
             self.lost += count
+            self.series.record_lost(now - self.measure_start_ns, count)
 
     def snapshot(self) -> RecorderSnapshot:
         """Immutable copy of the totals, ready to merge or serialise."""

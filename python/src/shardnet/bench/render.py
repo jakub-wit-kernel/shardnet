@@ -49,11 +49,12 @@ def _codes_line(codes: Mapping[str, int]) -> str:
 def progress_line(summary: SlotSummary, tag: str = "") -> str:
     """One live line per second: ``[w0] 3s  12,345 req/s  p50 ...``."""
     prefix = f"[{tag}] " if tag else ""
-    return (
+    line = (
         f"{prefix}{summary.second + 1}s  {summary.rps:,.0f} req/s  "
         f"p50 {summary.p50_us:.1f}us  p99 {summary.p99_us:.1f}us  "
         f"errors {summary.errors}"
     )
+    return line + (f"  lost {summary.lost}" if summary.lost else "")
 
 
 def render_text(
@@ -185,7 +186,16 @@ def render_csv(results: Sequence[RunResult]) -> str:
     return out.getvalue()
 
 
-SERIES_COLUMNS = ("run", "second", "rps", "mbps", "p50_us", "p99_us", "errors")
+SERIES_COLUMNS = (
+    "run",
+    "second",
+    "rps",
+    "mbps",
+    "p50_us",
+    "p99_us",
+    "errors",
+    "lost",
+)
 
 
 def render_series_csv(results: Sequence[RunResult]) -> str:
@@ -204,6 +214,7 @@ def render_series_csv(results: Sequence[RunResult]) -> str:
                     f"{s.p50_us:.1f}",
                     f"{s.p99_us:.1f}",
                     s.errors,
+                    s.lost,
                 ]
             )
     return out.getvalue()

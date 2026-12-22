@@ -35,6 +35,7 @@ async def test_dropped_datagrams_are_counted_as_lost() -> None:
         snap = await Engine(w).run()
     assert snap.lost >= 1
     assert snap.requests > snap.lost
+    assert sum(slot.lost for slot in snap.series) == snap.lost
     assert snap.error_total == 0
 
 

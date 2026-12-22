@@ -134,8 +134,8 @@ histogram per second). `csv` gives one row per run with every metric and
 the errors by category. `markdown` produces the `scripts/bench.sh` table,
 plus a per-second table. With `--output FILE` the chosen format goes to
 the file and the text report still goes to the terminal. `--series-csv
-FILE` writes the per-second series (requests/s, MB/s, p50, p99, errors)
-as CSV for plotting; the JSON output carries the same summaries under
+FILE` writes the per-second series (requests/s, MB/s, p50, p99, errors,
+UDP losses) as CSV for plotting; the JSON output carries the same summaries under
 `series`.
 
 ## `matrix`: scenarios against a target server

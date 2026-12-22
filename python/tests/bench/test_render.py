@@ -18,6 +18,7 @@ from shardnet.bench.render import (
     render_text,
 )
 from shardnet.bench.result import RunResult, load_runs
+from shardnet.bench.series import SlotSummary
 from shardnet.bench.stats import ErrorKind, Recorder
 from shardnet.bench.workload import Workload
 
@@ -208,4 +209,10 @@ def test_json_carries_per_second_summaries() -> None:
         "p99_us",
         "errors",
         "mbps",
+        "lost",
     }
+
+
+def test_progress_line_shows_losses() -> None:
+    summary = SlotSummary(0, 10.0, 1.0, 2.0, 0, 0.1, lost=3)
+    assert progress_line(summary).endswith("errors 0  lost 3")
