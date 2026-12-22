@@ -166,3 +166,78 @@ async def test_trusted_peer_forwarding_chain_is_extended() -> None:
             b"GET / HTTP/1.1\r\nHost: h\r\nX-Forwarded-For: 198.51.100.7\r\n\r\n"
         )
     assert response.body == b"198.51.100.7, 127.0.0.1"
+
+
+LIMITS = """
+[[rate_limits]]
+name = "per-ip"
+limit = 2
+period = "1h"
+
+[[rate_limits]]
+name = "per-key"
+algorithm = "sliding_window"
+limit = 1
+period = "1h"
+key = "header:X-Api-Key"
+
+[[rate_limits]]
+name = "whole-route"
+limit = 3
+period = "1h"
+key = "route"
+"""
+
+LIMITED_ROUTES = """
+[[routes]]
+name = "ip"
+upstream = "u"
+path_prefix = "/ip"
+rate_limit = "per-ip"
+
+[[routes]]
+name = "key"
+upstream = "u"
+path_prefix = "/key"
+rate_limit = "per-key"
+
+[[routes]]
+name = "route"
+upstream = "u"
+path_prefix = "/route"
+rate_limit = "whole-route"
+"""
+
+
+async def test_rate_limit_by_client_address() -> None:
+    async with gateway(LIMITED_ROUTES, LIMITS) as (gw, http):
+        statuses = [await status_of(http, gw.url("/ip")) for _ in range(3)]
+        response = await http.get(gw.url("/ip"))
+        body = await response.json()
+        text = gw.metrics.render()
+    assert statuses == [200, 200, 429]
+    assert response.status == 429
+    assert body["error"]["detail"] == "rate limit exceeded"
+    # Two requests an hour: the next token is half an hour away.
+    assert response.headers.get("retry-after") == "1800"
+    assert 'gateway_rejected_total{route="ip",reason="rate_limit"} 2' in text
+
+
+async def test_rate_limit_by_header_value() -> None:
+    async with gateway(LIMITED_ROUTES, LIMITS) as (gw, http):
+        a1 = await status_of(http, gw.url("/key"), headers={"X-Api-Key": "a"})
+        a2 = await status_of(http, gw.url("/key"), headers={"X-Api-Key": "a"})
+        b1 = await status_of(http, gw.url("/key"), headers={"X-Api-Key": "b"})
+        anonymous = await status_of(http, gw.url("/key"))
+    assert (a1, a2, b1, anonymous) == (200, 429, 200, 200)
+
+
+async def test_rate_limit_for_a_whole_route() -> None:
+    async with gateway(LIMITED_ROUTES, LIMITS) as (gw, http):
+        statuses = [
+            await status_of(http, gw.url("/route"), headers={"X-Api-Key": str(i)})
+            for i in range(4)
+        ]
+        other = await status_of(http, gw.url("/ip"))
+    assert statuses == [200, 200, 200, 429]
+    assert other == 200

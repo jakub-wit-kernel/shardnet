@@ -60,6 +60,7 @@ from .forwarding import (
 from .metrics import NO_ROUTE, GatewayMetrics
 from .paths import PathError, RequestPath, normalize
 from .pool import ConnectionPool
+from .ratelimit import retry_after
 from .retry import Attempt, Failure, may_retry
 from .state import GatewayState, Route
 from .upstream import (
@@ -313,6 +314,22 @@ def _noop() -> None:
     return None
 
 
+def _limit_key(route: Route, request: Request, client_ip: str) -> str:
+    """The rate-limit key of a request under its route's policy.
+
+    A request without the policy's header is limited by address, in a
+    separate namespace so it cannot share a bucket with a header value.
+    """
+    kind, _, name = route.limit_key.partition(":")
+    if kind == "route":
+        return f"route:{route.name}"
+    if kind == "header":
+        value = request.headers.get(name)
+        if value is not None:
+            return f"header:{value}"
+    return f"ip:{client_ip}"
+
+
 def _admitted(client_ip: str, allow: CidrSet, deny: CidrSet) -> bool:
     """Deny wins; a non-empty allow list admits only its members."""
     if client_ip in deny:
@@ -464,6 +481,14 @@ class Proxy:
                 f"method {request.method} is not allowed on this route",
                 [("Allow", ", ".join(sorted(allowed)))],
             )
+        if route.limiter is not None:
+            key = _limit_key(route, request, scope.client_ip)
+            wait = route.limiter.check(key, self._clock())
+            if wait > 0:
+                self._reject(scope, "rate_limit")
+                raise GatewayError(
+                    429, "rate limit exceeded", [("Retry-After", retry_after(wait))]
+                )
 
     def _upstream_headers(
         self, state: GatewayState, request: Request, rid: str
