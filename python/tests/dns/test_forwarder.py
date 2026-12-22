@@ -117,17 +117,36 @@ async def test_failover_on_error_rcodes(rcode: int) -> None:
 
 
 async def test_servfail_when_every_upstream_fails() -> None:
+    clock = Clock()
     async with (
         FakeUpstream(lambda rx: None) as d1,
         FakeUpstream(answer(rcode=Rcode.SERVFAIL)) as d2,
     ):
-        fwd = Forwarder([d1.server, d2.server], timeout=0.1, attempts=2)
+        fwd = Forwarder(
+            [d1.server, d2.server],
+            cache=Cache(clock=clock),
+            timeout=0.1,
+            attempts=2,
+            failure_ttl=5,
+        )
         resp = await fwd.resolve(query())
         assert resp.rcode == Rcode.SERVFAIL
         assert resp.answer == []
         assert (len(d1.received), len(d2.received)) == (2, 2)
-        await fwd.resolve(query())  # SERVFAIL was not cached
+        # The failure is cached briefly, then upstreams are asked again.
+        assert (await fwd.resolve(query())).rcode == Rcode.SERVFAIL
+        assert len(d2.received) == 2
+        clock.now += 5
+        await fwd.resolve(query())
         assert len(d2.received) == 4
+
+
+async def test_failure_caching_can_be_disabled() -> None:
+    async with FakeUpstream(answer(rcode=Rcode.SERVFAIL)) as up:
+        fwd = Forwarder([up.server], attempts=1, failure_ttl=0)
+        await fwd.resolve(query())
+        await fwd.resolve(query())
+    assert len(up.received) == 2
 
 
 async def test_total_timeout_bounds_the_retries() -> None:

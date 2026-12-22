@@ -240,3 +240,15 @@ def test_size_bound_holds_under_many_names(clock: Clock) -> None:
 def test_bad_size() -> None:
     with pytest.raises(ValueError, match="max_entries"):
         Cache(max_entries=0)
+
+
+def test_failures_are_cached_briefly(clock: Clock) -> None:
+    cache = Cache(clock=clock)
+    cache.put_failure(question(), 3)
+    hit = cache.get(question())
+    assert hit is not None
+    assert (hit.rcode, hit.answer, hit.authority) == (Rcode.SERVFAIL, [], [])
+    clock.now += 3
+    assert cache.get(question()) is None
+    cache.put_failure(question(), 0)
+    assert len(cache) == 0

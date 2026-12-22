@@ -12,6 +12,9 @@ Negative answers (NXDOMAIN and NODATA) are cached per RFC 2308 for
 when the response carries the SOA that justifies that time; the SOA is
 kept so it can be served again with its decayed TTL.
 
+Resolution failures are remembered too, briefly and only when the
+forwarder asks (:meth:`Cache.put_failure`), as RFC 9520 requires.
+
 The cache holds at most ``max_entries`` entries and evicts the least
 recently used one, so memory stays bounded whatever clients ask for.
 
@@ -144,6 +147,16 @@ class Cache:
         answer = [rr.with_ttl(min(self._clamp(rr.ttl), ttl)) for rr in response.answer]
         self._store(question, response.rcode, answer, authority, ttl)
         return True
+
+    def put_failure(self, question: Question, ttl: int) -> None:
+        """Remember that resolving ``question`` failed (RFC 9520).
+
+        Serving SERVFAIL from the cache for a few seconds keeps a broken
+        or unreachable upstream from being hammered by every client
+        retry, which is what made resolution failures amplify outages.
+        """
+        if ttl > 0:
+            self._store(question, Rcode.SERVFAIL, [], [], ttl)
 
     def _store(
         self,

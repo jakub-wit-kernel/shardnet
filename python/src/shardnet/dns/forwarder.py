@@ -6,7 +6,9 @@ the upstreams, fastest first by smoothed RTT, each try with a fresh
 random query ID. An upstream that times out, fails or answers SERVFAIL,
 REFUSED, NOTIMP or FORMERR is skipped for the next, and the whole list
 is tried up to ``attempts`` times within an overall time limit. If
-nothing works the client gets SERVFAIL, which is not cached.
+nothing works the client gets SERVFAIL, and the failure is cached for
+``failure_ttl`` seconds (RFC 9520) so retries do not hammer upstreams
+that are already struggling.
 
 Identical questions arriving while one is already being looked up
 share that lookup instead of each sending their own upstream query,
@@ -57,6 +59,7 @@ class Forwarder:
         attempts: int = 2,
         total_timeout: float = 6.0,
         randomize_case: bool = False,
+        failure_ttl: int = 5,
     ) -> None:
         if attempts < 1:
             raise ValueError("attempts must be at least 1")
@@ -66,6 +69,7 @@ class Forwarder:
         self.attempts = attempts
         self.total_timeout = total_timeout
         self.randomize_case = randomize_case
+        self.failure_ttl = failure_ttl
         self.upstream_queries = 0
         self.coalesced = 0
         self._inflight: dict[tuple[Name, int, int], asyncio.Task[CachedAnswer]] = {}
@@ -153,6 +157,7 @@ class Forwarder:
                 self.cache.put(question, reply)
                 return CachedAnswer(reply.rcode, reply.answer, reply.authority)
         log.warning("all upstreams failed for %s", question.to_text())
+        self.cache.put_failure(question, self.failure_ttl)
         return _servfail()
 
 
