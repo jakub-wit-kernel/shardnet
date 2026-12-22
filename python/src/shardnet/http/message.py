@@ -54,6 +54,9 @@ class Request:
         """Values captured by the router, converted to their declared types."""
         self.state: dict[str, Any] = {}
         """Scratch space for middleware (request id, timings, ...)."""
+        self.switch_protocols: Callable[..., Any] | None = None
+        """Set by the server when this connection may change protocols;
+        used by :func:`.websocket.upgrade`."""
         url = urlsplit(head.target) if not head.target.startswith("/") else None
         raw = head.target if url is None else (url.path or "/")
         self.raw_path, _, self.query_string = raw.partition("?")

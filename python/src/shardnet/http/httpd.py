@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -43,6 +43,7 @@ from .parser import (
     RequestHead,
     RequestParser,
 )
+from .websocket import WebSocket
 from .wire import LAST_CHUNK, encode_chunk, encode_response_head
 
 __all__ = ["HttpConnection", "HttpServer", "ServerConfig"]
@@ -93,6 +94,8 @@ class HttpConnection(asyncio.Protocol):
         self._body_error: ParseError | None = None
         self._reading_paused = False
         self._body_timer: asyncio.TimerHandle | None = None
+        self._upgraded: WebSocket | None = None
+        self._closing_ws: asyncio.Task[None] | None = None
         self.peer: tuple[str, int] | None = None
         self.requests = 0
         self.closed = asyncio.get_running_loop().create_future()
@@ -107,11 +110,17 @@ class HttpConnection(asyncio.Protocol):
         self._task = asyncio.get_running_loop().create_task(self._serve())
 
     def data_received(self, data: bytes) -> None:
+        if self._upgraded is not None:
+            self._upgraded.feed_data(data)
+            return
         self._parser.feed(data)
         self._pump()
         self._arm_body_timer()
 
     def eof_received(self) -> bool:
+        if self._upgraded is not None:
+            self._upgraded.feed_eof()
+            return True
         self._parser.feed_eof()
         self._pump()
         # Keep the write side open so a pending response still goes out.
@@ -123,7 +132,10 @@ class HttpConnection(asyncio.Protocol):
         if self._body is not None:
             self._body.set_exception(ConnectionResetError("client disconnected"))
         self._server.connections.discard(self)
-        if self._task is not None and not self._task.done():
+        if self._upgraded is not None:
+            # The WebSocket handler learns about it from ConnectionClosedError.
+            self._upgraded.connection_lost(exc)
+        elif self._task is not None and not self._task.done():
             self._task.cancel()
         if not self.closed.done():
             self.closed.set_result(None)
@@ -276,7 +288,14 @@ class HttpConnection(asyncio.Protocol):
         request = Request(
             head, body, client=self.peer, max_body=self._config.limits.max_body
         )
+        if head.upgrade is not None and not head.chunked and not head.content_length:
+            request.switch_protocols = self._switch_protocols
         response = await self._call_handler(request)
+        if self._upgraded is not None:
+            ws = self._upgraded
+            if ws.open:
+                await ws.close()
+            return False
         limit = self._config.max_requests
         keep_alive = head.keep_alive and self._body_error is None
         keep_alive = keep_alive and not self._server.draining
@@ -302,6 +321,30 @@ class HttpConnection(asyncio.Protocol):
         except (HttpError, ConnectionError):
             return False
         return self._body_error is None
+
+    def _switch_protocols(
+        self,
+        headers: Headers,
+        factory: Callable[[asyncio.Transport, WriteFlow], WebSocket],
+    ) -> WebSocket:
+        """Answer 101 and hand the connection to a WebSocket."""
+        body = self._body
+        if self._upgraded is not None or self._transport is None:
+            raise RuntimeError("the connection cannot switch protocols now")
+        if body is None or not body.finished or self._body_error is not None:
+            raise RuntimeError("the request body is still being received")
+        headers.setdefault("Date", self._server.date.now())
+        if self._config.server_name:
+            headers.setdefault("Server", self._config.server_name)
+        self._write(encode_response_head(101, headers))
+        ws = factory(self._transport, self._flow)
+        self._upgraded = ws
+        self._cancel_body_timer()
+        self._resume_reading()
+        leftover = self._parser.take_buffered()
+        if leftover:
+            ws.feed_data(leftover)
+        return ws
 
     async def _call_handler(self, request: Request) -> Response:
         try:
@@ -428,8 +471,14 @@ class HttpConnection(asyncio.Protocol):
         """Server is stopping: finish the request in flight, then close.
 
         An idle keep-alive connection closes right away; a busy one sends
-        ``Connection: close`` with its current response.
+        ``Connection: close`` with its current response, and a WebSocket
+        is closed with 1001 (going away).
         """
+        ws = self._upgraded
+        if ws is not None and ws.open and self._closing_ws is None:
+            self._closing_ws = asyncio.get_running_loop().create_task(
+                ws.close(1001, "server shutting down")
+            )
         self._wakeup.set()
 
     def _close(self) -> None:
