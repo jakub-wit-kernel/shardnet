@@ -50,6 +50,7 @@ from shardnet.http.wire import (
 
 from .cidr import CidrSet
 from .clientip import client_address
+from .concurrency import LimitExceededError
 from .config import ListenerConfig
 from .endpoint import Endpoint
 from .forwarding import (
@@ -493,6 +494,18 @@ class Proxy:
         scope.route = route.name
         scope.upstream = route.upstream.name
         self._apply_policies(route, request, scope)
+        if route.concurrency is not None:
+            try:
+                await route.concurrency.acquire()
+            except LimitExceededError as e:
+                self._reject(scope, "concurrency")
+                detail = (
+                    "route is at its concurrency limit"
+                    if e.shed
+                    else "timed out waiting for a free slot on this route"
+                )
+                raise GatewayError(503, detail, [("Retry-After", "1")]) from None
+            scope.cleanups.append(route.concurrency.release)
         return await self._forward(state, route, request, path, scope)
 
     def _reject(self, scope: _Scope, reason: str) -> None:
