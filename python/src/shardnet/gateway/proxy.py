@@ -644,31 +644,43 @@ class Proxy:
         upstream.budget.record_request()
         tried: set[str] = set()
         retries = 0
+        ep = upstream.pick(self._clock(), tried, key)
+        if ep is None:
+            raise GatewayError(
+                503, f"upstream {upstream.name!r} has no available endpoint"
+            )
         while True:
-            ep = upstream.pick(self._clock(), tried, key)
-            if ep is None:
-                raise GatewayError(
-                    503, f"upstream {upstream.name!r} has no available endpoint"
-                )
             tried.add(ep.key)
+            outcome: Response | GatewayError
             try:
-                response = await self._guarded_attempt(call, ep)
+                outcome = await self._guarded_attempt(call, ep)
             except _AttemptFailedError as e:
-                if not self._may_retry(call, e.failure, retries):
-                    raise e.error from None
+                failure, outcome = e.failure, e.error
             else:
-                if response.status not in cfg.retry_statuses or not self._may_retry(
-                    call, Failure.STATUS, retries
-                ):
-                    return response
-                if isinstance(response.stream, _ResponseBody):
-                    await response.stream.discard()
+                if outcome.status not in cfg.retry_statuses:
+                    return outcome
+                failure = Failure.STATUS
+            # Choose the next endpoint before giving this outcome up: if
+            # the failure just ejected the last one, the client should
+            # see what went wrong rather than "no available endpoint".
+            following = None
+            if self._may_retry(call, failure, retries):
+                following = upstream.pick(self._clock(), tried, key)
+            if following is None or not upstream.budget.try_retry():
+                if isinstance(outcome, GatewayError):
+                    raise outcome
+                return outcome
+            if isinstance(outcome, Response) and isinstance(
+                outcome.stream, _ResponseBody
+            ):
+                await outcome.stream.discard()
             retries += 1
             if self._metrics is not None:
                 self._metrics.retries.labels(route.name, upstream.name).inc()
             delay = route.backoff.delay(retries)
             if delay > 0:
                 await asyncio.sleep(delay)
+            ep = following
 
     async def _guarded_attempt(self, call: _Call, ep: Endpoint) -> Response:
         """One attempt, admitted and judged by the upstream's circuit breaker.
@@ -701,12 +713,12 @@ class Proxy:
         return response
 
     def _may_retry(self, call: _Call, failure: Failure, retries: int) -> bool:
-        """Whether another attempt is allowed, spending retry budget if so."""
-        return (
-            retries < call.route.config.retries
-            and may_retry(call.attempt, failure)
-            and call.route.upstream.budget.try_retry()
-        )
+        """Whether the route and the request allow another attempt.
+
+        The retry budget is consulted separately, and last, so that
+        budget is only spent on retries that actually happen.
+        """
+        return retries < call.route.config.retries and may_retry(call.attempt, failure)
 
     async def _attempt(self, call: _Call, ep: Endpoint) -> Response:
         route, request = call.route, call.request

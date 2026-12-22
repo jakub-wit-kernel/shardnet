@@ -178,3 +178,46 @@ async def test_retry_budget_stops_retry_storms() -> None:
     assert status["retries"] == 5
     assert sum(hits.values()) == 15
     assert 'gateway_retries_total{route="r",upstream="u"} 5' in text
+
+
+EJECT_FAST = """
+[[upstreams]]
+name = "u"
+endpoints = [{{ address = "127.0.0.1:{port}" }}]
+[upstreams.outlier]
+consecutive_5xx = 1
+consecutive_connect_failures = 1
+max_ejected_percent = 100
+
+[[routes]]
+name = "r"
+upstream = "u"
+retries = 2
+retry_backoff = "0s"
+"""
+
+
+async def test_error_is_kept_when_it_ejects_the_last_endpoint() -> None:
+    toml = EJECT_FAST.format(port=closed_port())
+    async with running_gateway(toml) as gw, client() as http:
+        response = await http.get(gw.url("/"))
+        body = await response.json()
+        ep = gw.state.upstreams["u"].endpoints[0]
+        assert ep.ejections == 1
+    assert response.status == 502
+    assert body["error"]["detail"] == "could not connect to upstream 'u'"
+
+
+async def test_response_is_kept_when_it_ejects_the_last_endpoint() -> None:
+    async with (
+        upstream_server(handler("only", 503)) as up,
+        running_gateway(EJECT_FAST.format(port=up.port)) as gw,
+        client() as http,
+    ):
+        hits.clear()
+        response = await http.get(gw.url("/"))
+        assert response.status == 503
+        assert await response.read() == b"only:"
+        text = gw.metrics.render()
+    assert hits == {"only": 1}
+    assert 'gateway_retries_total{route="r",upstream="u"}' not in text
