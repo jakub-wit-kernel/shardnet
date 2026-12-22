@@ -263,3 +263,97 @@ def test_input_limit_on_the_first_read() -> None:
     _, conn, t = make(h, max_pending_in=4, read_chunk=16)
     t.feed(b"0123456789")
     assert conn.state is State.DEAD
+
+
+def test_close_with_nothing_queued_finishes_at_once() -> None:
+    h = RecordingHandler()
+    shard, conn, t = make(h)
+    conn.close()
+    assert conn.state is State.DEAD
+    assert t.lost
+    assert h.closes() == 1
+    assert shard.snapshot().active == 0
+
+
+def test_close_flushes_queued_output_first() -> None:
+    h = RecordingHandler()
+    _, conn, t = make(h)
+    t.kernel_room = 0
+    conn.send(b"goodbye")
+    conn.close()
+    assert conn.state is State.CLOSING
+    assert h.closes() == 0
+    assert not t.reading
+    with pytest.raises(ConnectionClosedError):
+        conn.send(b"more")
+    t.drain()
+    assert bytes(t.sent) == b"goodbye"
+    assert conn.state is State.DEAD
+    assert h.closes() == 1
+
+
+def test_close_is_idempotent() -> None:
+    h = RecordingHandler()
+    _, conn, t = make(h)
+    t.kernel_room = 0
+    conn.send(b"x")
+    conn.close()
+    conn.close()
+    t.drain()
+    conn.close()
+    assert h.closes() == 1
+    assert conn.state is State.DEAD
+
+
+def test_close_after_reply_from_on_data() -> None:
+    def reply_and_close(conn: Connection, data: memoryview | bytes) -> int:
+        conn.send(b"BYE\n")
+        conn.close()
+        return len(data)
+
+    h = RecordingHandler(reply_and_close)
+    _, conn, t = make(h)
+    t.kernel_room = 2
+    t.feed(b"QUIT\n")
+    assert conn.state is State.CLOSING
+    t.drain()
+    assert bytes(t.sent) == b"BYE\n"
+    assert conn.state is State.DEAD
+
+
+def test_input_after_close_is_ignored() -> None:
+    h = RecordingHandler()
+    _, conn, t = make(h)
+    t.kernel_room = 0
+    conn.send(b"x")
+    conn.close()
+    conn.buffer_updated(0)
+    assert h.data == []
+
+
+def test_abort_discards_queued_output() -> None:
+    h = RecordingHandler()
+    shard, conn, t = make(h)
+    t.kernel_room = 3
+    conn.send(b"abcdef")
+    conn.abort()
+    assert conn.state is State.DEAD
+    assert bytes(t.sent) == b"abc"
+    assert h.closes() == 1
+    snap = shard.snapshot()
+    assert snap.bytes_out == 3
+    assert snap.pending_out == 0
+    conn.abort()
+    assert h.closes() == 1
+
+
+def test_abort_while_closing_stops_the_flush() -> None:
+    h = RecordingHandler()
+    _, conn, t = make(h)
+    t.kernel_room = 0
+    conn.send(b"stuck")
+    conn.close()
+    conn.abort()
+    assert conn.state is State.DEAD
+    assert h.closes() == 1
+    assert not t.sent

@@ -127,6 +127,26 @@ class Connection(asyncio.BufferedProtocol):
             self._destroy("send error")
             raise ConnectionClosedError(f"connection {self.id:x}: send failed")
 
+    def close(self) -> None:
+        """Close once every queued byte has been sent. Idempotent.
+
+        Reading stops at once; ``on_close`` runs when the output has been
+        flushed (immediately if nothing is queued).
+        """
+        if self._state is not State.OPEN:
+            return
+        self._state = State.CLOSING
+        self._in = None
+        if self._transport is None:
+            self._destroy("local close")
+            return
+        # The transport flushes its buffer first, then reports the loss.
+        self._transport.close()
+
+    def abort(self) -> None:
+        """Close now, discarding queued output."""
+        self._destroy("abort")
+
     # ---- asyncio protocol callbacks ---------------------------------------
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
@@ -198,6 +218,8 @@ class Connection(asyncio.BufferedProtocol):
     def connection_lost(self, exc: Exception | None) -> None:
         if exc is not None:
             self._destroy(f"error: {exc}")
+        elif self._state is State.CLOSING:
+            self._destroy("local close")
         else:
             self._destroy("hangup")
 

@@ -29,7 +29,6 @@ class FakeTransport(asyncio.Transport):
         self.fail_writes = False
         self.closing = False
         self.lost = False
-        self.lost_count = 0
         self.reading = True
         self.high = 64 * 1024
         self.low = 16 * 1024
@@ -132,7 +131,6 @@ class FakeTransport(asyncio.Transport):
         self._lose(exc or ConnectionResetError("reset by peer"))
 
     def _lose(self, exc: Exception | None) -> None:
-        self.lost_count += 1
         if not self.lost:
             self.lost = True
             self.protocol.connection_lost(exc)
