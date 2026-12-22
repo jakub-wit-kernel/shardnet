@@ -14,12 +14,15 @@ which also blunts birthday attacks that rely on many parallel queries
 for the same name.
 
 Upstream responses are only accepted after :mod:`.transport` has
-checked source address, ID and question.
+checked source address, ID and question. With ``randomize_case`` the
+question also goes out in random letter case (DNS 0x20) and the echo
+must match it exactly, adding up to one bit of entropy per letter.
 """
 
 from __future__ import annotations
 
 import asyncio
+import secrets
 from collections.abc import Sequence
 
 from shardnet.common.clock import Deadline
@@ -36,6 +39,8 @@ __all__ = ["Forwarder"]
 
 log = get_logger("dns")
 
+_LOWER = frozenset(range(ord("a"), ord("z") + 1))
+
 # Upstream rcodes that say "this server cannot help", not "no such name".
 _TRY_NEXT = frozenset({Rcode.SERVFAIL, Rcode.REFUSED, Rcode.NOTIMP, Rcode.FORMERR})
 
@@ -51,6 +56,7 @@ class Forwarder:
         timeout: float = 2.0,
         attempts: int = 2,
         total_timeout: float = 6.0,
+        randomize_case: bool = False,
     ) -> None:
         if attempts < 1:
             raise ValueError("attempts must be at least 1")
@@ -59,6 +65,7 @@ class Forwarder:
         self.timeout = timeout
         self.attempts = attempts
         self.total_timeout = total_timeout
+        self.randomize_case = randomize_case
         self.upstream_queries = 0
         self.coalesced = 0
         self._inflight: dict[tuple[Name, int, int], asyncio.Task[CachedAnswer]] = {}
@@ -115,17 +122,22 @@ class Forwarder:
                 remaining = deadline.remaining()
                 if not remaining:
                     return _servfail()
+                sent = question
+                if self.randomize_case:
+                    sent = Question(
+                        mix_case(question.name), question.rrtype, question.rrclass
+                    )
                 query = Message(
-                    id=new_query_id(),
-                    flags=Flag.RD,
-                    questions=[question],
-                    edns=Edns(),
+                    id=new_query_id(), flags=Flag.RD, questions=[sent], edns=Edns()
                 )
                 started = loop.time()
                 self.upstream_queries += 1
                 try:
                     reply = await exchange(
-                        query, upstream.server, min(self.timeout, remaining)
+                        query,
+                        upstream.server,
+                        min(self.timeout, remaining),
+                        exact_case=self.randomize_case,
                     )
                 except QueryError as e:
                     upstream.record_failure(loop.time() - started)
@@ -136,10 +148,39 @@ class Forwarder:
                     log.debug("upstream %s said %s", upstream.server, reply.rcode)
                     continue
                 upstream.record_success(loop.time() - started)
+                if self.randomize_case:
+                    _restore_case(reply, sent.name, question.name)
                 self.cache.put(question, reply)
                 return CachedAnswer(reply.rcode, reply.answer, reply.authority)
         log.warning("all upstreams failed for %s", question.to_text())
         return _servfail()
+
+
+def mix_case(name: Name) -> Name:
+    """``name`` with the case of each ASCII letter flipped at random.
+
+    DNS 0x20 (draft-vixie-dnsext-dns0x20): servers echo the question as
+    sent, so every letter adds a bit an off-path spoofer has to guess.
+    """
+    labels: list[bytes] = []
+    for label in name.labels:
+        bits = secrets.randbits(len(label))
+        labels.append(
+            bytes(
+                byte ^ 0x20 if (byte | 0x20) in _LOWER and bits >> i & 1 else byte
+                for i, byte in enumerate(label)
+            )
+        )
+    return Name(labels)
+
+
+def _restore_case(reply: Message, sent: Name, original: Name) -> None:
+    # Records owned by the query name come back in the mixed case; give
+    # them the client's spelling again so answers do not look garbled.
+    for section in (reply.answer, reply.authority):
+        for i, rr in enumerate(section):
+            if rr.name.labels == sent.labels:
+                section[i] = rr.with_name(original)
 
 
 def _servfail() -> CachedAnswer:

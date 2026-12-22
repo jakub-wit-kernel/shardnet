@@ -8,7 +8,7 @@ import pytest
 
 from shardnet.dns.cache import Cache
 from shardnet.dns.constants import Flag, Rcode, RRType
-from shardnet.dns.forwarder import Forwarder
+from shardnet.dns.forwarder import Forwarder, mix_case
 from shardnet.dns.message import Edns, Message, Question, ResourceRecord
 from shardnet.dns.name import Name
 from shardnet.dns.server import DnsServer
@@ -247,3 +247,50 @@ async def test_close_cancels_lookups_in_flight() -> None:
         await fwd.close()
         with pytest.raises(asyncio.CancelledError):
             await waiter
+
+
+LONG = "thequickbrownfoxjumps.overthelazydog.example.com."
+
+
+def test_mix_case_only_flips_letters() -> None:
+    name = Name.from_text("a-1.B_2.example.")
+    mixed = {mix_case(name).to_text() for _ in range(64)}
+    assert all(Name.from_text(m) == name for m in mixed)
+    assert all(m.replace("A", "a").replace("b", "B")[:8] == "a-1.B_2." for m in mixed)
+    assert len({mix_case(Name.from_text(LONG)).to_text() for _ in range(8)}) > 1
+
+
+async def test_0x20_requires_the_exact_case_back() -> None:
+    record = LONG + " 60 IN A 192.0.2.1"
+    async with FakeUpstream(answer(record)) as echoing:
+        fwd = Forwarder([echoing.server], randomize_case=True)
+        resp = await fwd.resolve(query(LONG))
+    sent = echoing.received[0].query.questions[0].name
+    assert sent == Name.from_text(LONG)
+    assert sent.labels != Name.from_text(LONG).labels  # p(all lower) = 2**-40
+    assert len(resp.answer) == 1
+
+
+async def test_0x20_restores_the_client_spelling() -> None:
+    def script(rx: Received) -> Reply:
+        resp = rx.query.make_response()
+        q = rx.query.questions[0]
+        resp.answer.append(ResourceRecord.from_text(f"{q.name} 60 IN A 192.0.2.1"))
+        return resp
+
+    async with FakeUpstream(script) as up:
+        resp = await Forwarder([up.server], randomize_case=True).resolve(query(LONG))
+    assert resp.answer[0].name.to_text() == LONG
+
+
+async def test_0x20_ignores_an_answer_in_the_wrong_case() -> None:
+    def lowercasing(rx: Received) -> Reply:
+        resp = answer(LONG + " 60 IN A 192.0.2.1")(rx)
+        assert isinstance(resp, Message)
+        resp.questions = [Question(Name.from_text(LONG), RRType.A)]
+        return resp
+
+    async with FakeUpstream(lowercasing) as up:
+        fwd = Forwarder([up.server], randomize_case=True, timeout=0.2, attempts=1)
+        resp = await fwd.resolve(query(LONG))
+    assert resp.rcode == Rcode.SERVFAIL

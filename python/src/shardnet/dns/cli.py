@@ -176,6 +176,11 @@ def _add_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
         "--upstream-timeout", type=float, default=2.0, help="seconds per upstream try"
     )
     p.add_argument(
+        "--randomize-case",
+        action="store_true",
+        help="send upstream questions in random letter case (DNS 0x20)",
+    )
+    p.add_argument(
         "--max-negative-ttl", type=int, default=3600, help="cap for cached NXDOMAIN"
     )
     p.add_argument(
@@ -208,6 +213,7 @@ def _serve_config(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> Dn
             max_ttl=ns.max_ttl,
             max_negative_ttl=ns.max_negative_ttl,
             upstream_timeout=ns.upstream_timeout,
+            randomize_case=ns.randomize_case,
             udp_payload=ns.udp_payload,
             rate_limit=ns.rate_limit,
             rate_burst=ns.rate_burst,

@@ -81,20 +81,24 @@ def new_query_id() -> int:
     return secrets.randbelow(0x10000)
 
 
-def _acceptable(query: Message, response: Message) -> bool:
+def _acceptable(query: Message, response: Message, exact_case: bool) -> bool:
     if response.id != query.id or Flag.QR not in response.flags:
         return False
     if len(response.questions) != len(query.questions):
         return False
-    return all(
-        a.matches(b) for a, b in zip(query.questions, response.questions, strict=True)
-    )
+    for asked, echoed in zip(query.questions, response.questions, strict=True):
+        if not asked.matches(echoed):
+            return False
+        if exact_case and asked.name.labels != echoed.name.labels:
+            return False
+    return True
 
 
 class _UdpExchange(asyncio.DatagramProtocol):
-    def __init__(self, query: Message, server: Server) -> None:
+    def __init__(self, query: Message, server: Server, exact_case: bool) -> None:
         self.query = query
         self.server = server
+        self.exact_case = exact_case
         self.future: asyncio.Future[Message] = (
             asyncio.get_running_loop().create_future()
         )
@@ -109,7 +113,7 @@ class _UdpExchange(asyncio.DatagramProtocol):
         except WireError:
             self.ignored += 1
             return
-        if not _acceptable(self.query, response):
+        if not _acceptable(self.query, response, self.exact_case):
             self.ignored += 1
             return
         self.future.set_result(response)
@@ -120,14 +124,22 @@ class _UdpExchange(asyncio.DatagramProtocol):
             self.future.set_exception(QueryError(f"{self.server}: {exc}"))
 
 
-async def udp_exchange(query: Message, server: Server, time_limit: float) -> Message:
-    """Send ``query`` over UDP and wait for an acceptable response."""
+async def udp_exchange(
+    query: Message, server: Server, time_limit: float, *, exact_case: bool = False
+) -> Message:
+    """Send ``query`` over UDP and wait for an acceptable response.
+
+    With ``exact_case`` the echoed question must match letter case too,
+    which is what makes 0x20 case randomization a defence.
+    """
     loop = asyncio.get_running_loop()
     family = server.family
     local = ("::" if family == socket.AF_INET6 else "0.0.0.0", 0)
     try:
         transport, protocol = await loop.create_datagram_endpoint(
-            lambda: _UdpExchange(query, server), local_addr=local, family=family
+            lambda: _UdpExchange(query, server, exact_case),
+            local_addr=local,
+            family=family,
         )
     except OSError as e:
         raise QueryError(f"{server}: {e.strerror}") from None
@@ -143,7 +155,9 @@ async def udp_exchange(query: Message, server: Server, time_limit: float) -> Mes
         transport.close()
 
 
-async def tcp_exchange(query: Message, server: Server, time_limit: float) -> Message:
+async def tcp_exchange(
+    query: Message, server: Server, time_limit: float, *, exact_case: bool = False
+) -> Message:
     """Send ``query`` over TCP (RFC 7766 length-prefixed framing)."""
     data = query.to_wire()
     writer: asyncio.StreamWriter | None = None
@@ -169,25 +183,30 @@ async def tcp_exchange(query: Message, server: Server, time_limit: float) -> Mes
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
-    if not _acceptable(query, response):
+    if not _acceptable(query, response, exact_case):
         raise QueryError(f"{server}: response does not match the query")
     return response
 
 
 async def exchange(
-    query: Message, server: Server, time_limit: float, *, tcp: bool = False
+    query: Message,
+    server: Server,
+    time_limit: float,
+    *,
+    tcp: bool = False,
+    exact_case: bool = False,
 ) -> Message:
     """Query over UDP, retrying over TCP if the answer was truncated.
 
     ``time_limit`` bounds the whole exchange, fallback included.
     """
     if tcp:
-        return await tcp_exchange(query, server, time_limit)
+        return await tcp_exchange(query, server, time_limit, exact_case=exact_case)
     deadline = Deadline(time_limit)
-    response = await udp_exchange(query, server, time_limit)
+    response = await udp_exchange(query, server, time_limit, exact_case=exact_case)
     if Flag.TC not in response.flags:
         return response
     remaining = deadline.remaining()
     if not remaining:
         raise QueryTimeoutError(f"{server}: no time left for the TCP retry")
-    return await tcp_exchange(query, server, remaining)
+    return await tcp_exchange(query, server, remaining, exact_case=exact_case)

@@ -95,6 +95,7 @@ class DnsConfig:
     max_ttl: int = 86400
     max_negative_ttl: int = 3600
     upstream_timeout: float = 2.0
+    randomize_case: bool = False
     udp_payload: int = DEFAULT_UDP_PAYLOAD
     tcp_idle_timeout: float = 10.0
     rate_limit: float = 0.0
@@ -120,7 +121,10 @@ class DnsService:
                 max_negative_ttl=config.max_negative_ttl,
             )
             self.forwarder = Forwarder(
-                config.forwarders, cache=cache, timeout=config.upstream_timeout
+                config.forwarders,
+                cache=cache,
+                timeout=config.upstream_timeout,
+                randomize_case=config.randomize_case,
             )
         self.server = DnsServer(
             Dispatcher(self.authority, self.forwarder),
