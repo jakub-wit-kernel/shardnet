@@ -57,6 +57,15 @@ class ServerConfig:
     limits: Limits = field(default_factory=Limits)
     body_buffer: int = 256 * 1024
     """Request body bytes buffered before reading from the socket pauses."""
+    idle_timeout: float = 30.0
+    """Seconds a keep-alive connection may wait for its next request."""
+    header_timeout: float = 10.0
+    """Seconds from the first byte of a request until its head is complete.
+    A fixed budget, so trickling bytes (slowloris) does not extend it."""
+    body_timeout: float = 30.0
+    """Seconds a request body may stall while the handler waits for it."""
+    write_timeout: float = 30.0
+    """Seconds a response write may wait for a client that stopped reading."""
     server_name: str | None = "shardnet"
     """Value of the Server header, or None to omit it."""
 
@@ -75,6 +84,7 @@ class HttpConnection(asyncio.Protocol):
         self._body: ByteStream | None = None
         self._body_error: ParseError | None = None
         self._reading_paused = False
+        self._body_timer: asyncio.TimerHandle | None = None
         self.peer: tuple[str, int] | None = None
         self.requests = 0
         self.closed = asyncio.get_running_loop().create_future()
@@ -91,6 +101,7 @@ class HttpConnection(asyncio.Protocol):
     def data_received(self, data: bytes) -> None:
         self._parser.feed(data)
         self._pump()
+        self._arm_body_timer()
 
     def eof_received(self) -> bool:
         self._parser.feed_eof()
@@ -100,6 +111,7 @@ class HttpConnection(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._flow.connection_lost(exc)
+        self._cancel_body_timer()
         if self._body is not None:
             self._body.set_exception(ConnectionResetError("client disconnected"))
         self._server.connections.discard(self)
@@ -140,14 +152,47 @@ class HttpConnection(asyncio.Protocol):
         if not self._reading_paused and self._transport is not None:
             self._reading_paused = True
             self._transport.pause_reading()
+        # The handler is behind, not the client: the stall timer stops.
+        self._cancel_body_timer()
 
     def _resume_reading(self) -> None:
         if self._reading_paused and self._transport is not None:
             self._reading_paused = False
             self._transport.resume_reading()
+        self._arm_body_timer()
+
+    def _arm_body_timer(self) -> None:
+        """(Re)start the body stall timer while a body is still arriving."""
+        self._cancel_body_timer()
+        body = self._body
+        if body is None or body.finished or self._reading_paused:
+            return
+        loop = asyncio.get_running_loop()
+        self._body_timer = loop.call_later(
+            self._config.body_timeout, self._body_timed_out
+        )
+
+    def _cancel_body_timer(self) -> None:
+        if self._body_timer is not None:
+            self._body_timer.cancel()
+            self._body_timer = None
+
+    def _body_timed_out(self) -> None:
+        self._body_timer = None
+        if self._body is not None and not self._body.finished:
+            self._body_error = ParseError("request body timed out", status=408)
+            self._body.set_exception(self._body_error)
 
     async def _read_head(self) -> RequestHead | None:
-        """The next request head, or None once the client has gone."""
+        """The next request head, or None once the client has gone.
+
+        An idle connection is closed silently after ``idle_timeout``; a
+        request whose head is still incomplete ``header_timeout`` after
+        its first byte gets 408.
+        """
+        loop = asyncio.get_running_loop()
+        idle_deadline = loop.time() + self._config.idle_timeout
+        head_deadline: float | None = None
         while True:
             event = self._parser.next_event()
             if isinstance(event, RequestHead):
@@ -156,9 +201,18 @@ class HttpConnection(asyncio.Protocol):
                 return None
             if event is not Pending.NEED_DATA:
                 raise RuntimeError(f"unexpected parser event {event!r}")
+            if head_deadline is None and not self._parser.idle:
+                head_deadline = loop.time() + self._config.header_timeout
+            deadline = idle_deadline if head_deadline is None else head_deadline
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                if head_deadline is None:
+                    return None
+                raise ParseError("request header timed out", status=408)
             self._resume_reading()
             self._wakeup.clear()
-            await self._wakeup.wait()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wakeup.wait(), remaining)
 
     # -- serving ---------------------------------------------------------
 
@@ -189,6 +243,7 @@ class HttpConnection(asyncio.Protocol):
         self._body = body
         self._body_error = None
         self._pump()
+        self._arm_body_timer()
         request = Request(
             head, body, client=self.peer, max_body=self._config.limits.max_body
         )
@@ -196,6 +251,7 @@ class HttpConnection(asyncio.Protocol):
         keep_alive = head.keep_alive and self._body_error is None
         keep_alive = await self._write_response(request, response, keep_alive)
         self._body = None
+        self._cancel_body_timer()
         # A body the handler ignored can be skipped if it fully arrived.
         return keep_alive and body.finished and self._body_error is None
 
@@ -211,6 +267,16 @@ class HttpConnection(asyncio.Protocol):
             return Response.from_error(HttpError(500))
 
     # -- writing ---------------------------------------------------------
+
+    async def _drain(self) -> None:
+        """Wait for write buffer space, at most ``write_timeout``."""
+        if not self._flow.paused:
+            return
+        try:
+            await asyncio.wait_for(self._flow.drain(), self._config.write_timeout)
+        except TimeoutError:
+            self._abort()
+            raise ConnectionResetError("client stopped reading") from None
 
     def _write(self, data: bytes) -> None:
         if self._transport is None or self._flow.closed:
@@ -263,7 +329,7 @@ class HttpConnection(asyncio.Protocol):
                 return False
         else:
             await _close_stream(stream)
-        await self._flow.drain()
+        await self._drain()
         return keep_alive
 
     async def _write_stream(
@@ -297,7 +363,7 @@ class HttpConnection(asyncio.Protocol):
             if length is not None and sent > length:
                 raise ValueError("stream longer than its Content-Length")
             self._write(encode_chunk(chunk) if chunked else chunk)
-            await self._flow.drain()
+            await self._drain()
         if length is not None and sent != length:
             raise ValueError("stream shorter than its Content-Length")
 
@@ -308,7 +374,7 @@ class HttpConnection(asyncio.Protocol):
         headers.set("Connection", "close")
         with contextlib.suppress(ConnectionError):
             self._write(encode_response_head(error.status, headers) + response.body)
-            await self._flow.drain()
+            await self._drain()
 
     def _close(self) -> None:
         if self._transport is not None and not self._transport.is_closing():

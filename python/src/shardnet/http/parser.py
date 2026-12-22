@@ -202,6 +202,11 @@ class _MessageParser(Generic[H]):
         """
         return len(self._buf)
 
+    @property
+    def idle(self) -> bool:
+        """True between messages, before any byte of the next one arrived."""
+        return self._state is _State.START and not self._buf and self._head_bytes == 0
+
     def take_buffered(self) -> bytes:
         """Remove and return unparsed bytes, after a protocol switch."""
         if self._state is not _State.DONE:

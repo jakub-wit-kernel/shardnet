@@ -148,6 +148,10 @@ class WriteFlow:
         self._lost: BaseException | None = None
         self.closed = False
 
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
     def pause_writing(self) -> None:
         self._paused = True
 
