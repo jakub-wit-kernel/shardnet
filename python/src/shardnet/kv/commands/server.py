@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Server commands: INFO, CONFIG, COMMAND and TIME."""
+"""Server commands: INFO, CONFIG, COMMAND, TIME and SHUTDOWN."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from ..config import ConfigSetError, apply_params, format_param, param_names
+from ..errors import SYNTAX
 from ..glob import compile_glob
 from ..info import build_info
-from ..registry import COMMANDS, CommandSpec, command
+from ..registry import COMMANDS, NO_REPLY, CommandSpec, command
 from ..resp import OK, ReplyError, RespSet, SimpleString, VerbatimString
 from ..session import Session
 
@@ -117,3 +118,35 @@ def command_(s: Session, argv: list[bytes]) -> Any:
 def time_(s: Session, argv: list[bytes]) -> Any:
     ms = s.engine.keyspace.clock.now_ms()
     return [b"%d" % (ms // 1000), b"%d" % (ms % 1000 * 1000)]
+
+
+@command("shutdown", -1, "admin nomulti")
+def shutdown(s: Session, argv: list[bytes]) -> Any:
+    options = {a.upper() for a in argv[1:]}
+    if (
+        not options <= {b"SAVE", b"NOSAVE", b"NOW", b"FORCE"}
+        or {
+            b"SAVE",
+            b"NOSAVE",
+        }
+        <= options
+    ):
+        raise ReplyError(SYNTAX)
+    engine = s.engine
+    if engine.shutdown_hook is None:
+        raise ReplyError("ERR SHUTDOWN is not available in this process")
+    persistence = engine.persistence
+    save = b"SAVE" in options or (
+        bool(engine.config.save_points) and b"NOSAVE" not in options
+    )
+    if save:
+        try:
+            persistence.save()
+        except ReplyError:
+            if b"FORCE" not in options:
+                raise ReplyError("ERR Errors trying to SHUTDOWN. Check logs.") from None
+    # Saved now (or deliberately not): nothing left to save on the way out.
+    persistence.final_save = False
+    engine.shutdown_hook()
+    s.close_after_reply = True
+    return NO_REPLY

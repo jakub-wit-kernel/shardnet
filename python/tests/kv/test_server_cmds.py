@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from shardnet.kv.config import KVConfig, apply_params, format_param, param_names
+from shardnet.kv.registry import NO_REPLY
 from shardnet.kv.resp import RespSet, SimpleString, VerbatimString
 
 from .conftest import Harness, ManualClock
@@ -191,3 +194,40 @@ def test_reset(h: Harness) -> None:
     assert (s.db_index, s.protocol, s.name, s.multi) == (0, 2, b"", None)
     assert not s.watched
     assert not s.channels
+
+
+def test_shutdown_needs_a_server(h: Harness) -> None:
+    assert h.err("SHUTDOWN") == "ERR SHUTDOWN is not available in this process"
+    assert h.err("SHUTDOWN", "SAVE", "NOSAVE") == "ERR syntax error"
+    assert h.err("SHUTDOWN", "LATER") == "ERR syntax error"
+
+
+@pytest.mark.parametrize(
+    ("args", "save_points", "saved"),
+    [
+        ((), "", False),
+        ((), "60 1", True),
+        (("NOSAVE",), "60 1", False),
+        (("SAVE", "NOW"), "", True),
+    ],
+)
+def test_shutdown(
+    h: Harness, tmp_path: Path, args: tuple[str, ...], save_points: str, saved: bool
+) -> None:
+    calls: list[int] = []
+    h.engine.shutdown_hook = lambda: calls.append(1)
+    h.engine.config.dir = str(tmp_path)
+    h.ok("CONFIG", "SET", "save", save_points)
+    h.ok("SET", "k", "v")
+    assert h("SHUTDOWN", *args) is NO_REPLY
+    assert calls == [1]
+    assert h.session.close_after_reply
+    assert h.engine.persistence.snapshot_path.exists() == saved
+    assert h.engine.persistence.final_save is False
+
+
+def test_shutdown_refused_when_the_save_fails(h: Harness, tmp_path: Path) -> None:
+    h.engine.shutdown_hook = lambda: None
+    h.engine.config.dir = str(tmp_path / "missing")
+    assert h.err("SHUTDOWN", "SAVE") == "ERR Errors trying to SHUTDOWN. Check logs."
+    assert h("SHUTDOWN", "SAVE", "FORCE") is NO_REPLY

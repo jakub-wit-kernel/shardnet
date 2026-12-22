@@ -200,13 +200,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except ConfigError as e:
         print(f"shardnet kv: {e}", file=sys.stderr)
         return 2
-    server = KVServer(config)
+    stop = ShutdownSignal()
+    server = KVServer(config, on_shutdown=stop.trigger)
 
     def ready() -> None:
         print(f"listening kv={server.port}", flush=True)
 
     try:
-        asyncio.run(run_service(server, drain=args.drain, on_ready=ready))
+        asyncio.run(
+            run_service(server, drain=args.drain, on_ready=ready, shutdown=stop)
+        )
     except (ShardnetError, OSError) as e:
         print(f"shardnet kv: {e}", file=sys.stderr)
         return 1
@@ -247,6 +250,11 @@ class _Repl:
             reply = await self.client.execute(*argv)
         except ReplyError as e:
             reply = e
+        except ConnectionError:
+            if name != b"shutdown":
+                raise
+            # A successful SHUTDOWN has no reply: the server just goes away.
+            return True
         self.print(reply)
         if name == b"select" and reply == b"OK":
             self.db = int(argv[1])

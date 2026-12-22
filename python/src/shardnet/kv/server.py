@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from typing import Any, Final, cast
 
 from shardnet.common.errors import ProtocolError
@@ -222,9 +223,18 @@ class Connection(asyncio.Protocol):
 class KVServer:
     """The key-value service: a listener, connections and the cron task."""
 
-    def __init__(self, config: KVConfig, engine: Engine | None = None) -> None:
+    def __init__(
+        self,
+        config: KVConfig,
+        engine: Engine | None = None,
+        *,
+        on_shutdown: Callable[[], None] | None = None,
+    ) -> None:
+        """``on_shutdown`` is called when a client sends SHUTDOWN; without
+        it the command is refused."""
         self.config = config
         self.engine = engine if engine is not None else Engine(config)
+        self.engine.shutdown_hook = on_shutdown
         self.connections: set[Connection] = set()
         self._all_closed = asyncio.Event()
         self._server: asyncio.Server | None = None

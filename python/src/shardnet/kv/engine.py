@@ -107,6 +107,8 @@ class Engine(KeyspaceEvents):
         self.watchers: dict[tuple[int, bytes], set[Session]] = {}
         self._propagate_as: list[list[bytes]] | None = None
         self.persistence: Persistence = Persistence(self)
+        # Installed by the server: begin a graceful shutdown (SHUTDOWN).
+        self.shutdown_hook: Callable[[], None] | None = None
 
     # -- sessions ---------------------------------------------------------
 

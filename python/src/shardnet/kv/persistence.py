@@ -93,6 +93,9 @@ class Persistence:
         self.last_bgsave_seconds = -1
         self._bgsave: asyncio.Task[None] | None = None
         self._stopping = False
+        # Overrides the save points' say on saving at shutdown (SHUTDOWN
+        # SAVE / NOSAVE); None leaves it to the configuration.
+        self.final_save: bool | None = None
         self.aof: AofWriter | None = None
         # Why the last AOF write failed; empty while writes succeed.
         self.aof_error = ""
@@ -530,7 +533,10 @@ class Persistence:
         await self.wait_bgsave()
         await self.wait_rewrite()
         await self._close_aof()
-        if self.engine.config.save_points:
+        final_save = self.final_save
+        if final_save is None:
+            final_save = bool(self.engine.config.save_points)
+        if final_save:
             # A failure is already logged; shut down regardless, as Redis does
             # when asked to.
             with contextlib.suppress(ReplyError):

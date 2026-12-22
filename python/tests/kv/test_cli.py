@@ -224,3 +224,14 @@ async def test_serve_rejects_bad_settings(tmp_path: Path) -> None:
     assert code == 2
     assert out == ""
     assert "maxmemory" in err
+
+
+async def test_shutdown_from_the_cli_stops_the_server(tmp_path: Path) -> None:
+    proc = await spawn("serve", "--port", "0", "--dir", str(tmp_path))
+    assert proc.stdout is not None
+    line = (await asyncio.wait_for(proc.stdout.readline(), TIMEOUT)).decode()
+    port = line.strip().split("=")[1]
+    assert await run("cli", "-p", port, "SET", "k", "v") == (0, "OK\n", "")
+    assert await run("cli", "-p", port, "SHUTDOWN", "SAVE") == (0, "", "")
+    assert await asyncio.wait_for(proc.wait(), TIMEOUT) == 0
+    assert (tmp_path / "dump.snkv").exists()
