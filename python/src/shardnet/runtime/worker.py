@@ -128,8 +128,9 @@ class Worker:
         """Graceful stop, like ``sn_server_stop``.
 
         Stop accepting (connections still in this worker's accept queue
-        are reset), close the UDP socket, then close every connection
-        after its queued output is flushed. Whatever is still open after
+        are reset), close the UDP socket, then let the handler's
+        ``on_shutdown`` close every connection, which by default happens
+        once its queued output is flushed. Whatever is still open after
         ``drain`` seconds is closed forcibly. Idempotent; concurrent
         callers all wait for the same stop.
         """
@@ -142,7 +143,11 @@ class Worker:
         shard.draining = True
         await self._close_sockets()
         for conn in list(shard.live):
-            conn.close()
+            try:
+                shard.handler.on_shutdown(conn)
+            except Exception:
+                log.exception("on_shutdown failed for conn %x", conn.id)
+                conn.abort()
         if shard.live:
             log.info("draining: %d connections left", len(shard.live))
             try:

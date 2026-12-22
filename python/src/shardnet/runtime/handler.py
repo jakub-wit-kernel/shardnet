@@ -54,6 +54,15 @@ class Handler:
         ``conn.send()`` raises and ``conn.close()`` does nothing.
         """
 
+    def on_shutdown(self, conn: Connection) -> None:
+        """The worker began a graceful stop; by default, ``conn.close()``.
+
+        Override it to tell the peer first (a goodbye frame, say) or to
+        finish an in-flight exchange; whatever is still open when the
+        drain deadline passes is closed forcibly.
+        """
+        conn.close()
+
     def on_datagram(
         self, endpoint: DatagramEndpoint, data: bytes, addr: PeerAddress
     ) -> None:

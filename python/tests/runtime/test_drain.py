@@ -128,3 +128,60 @@ async def test_handlers_see_on_close_for_every_drained_connection() -> None:
     assert h.closes() == 4
     for _, writer in clients:
         writer.close()
+
+
+class Goodbye(RecordingHandler):
+    def on_shutdown(self, conn: Connection) -> None:
+        conn.send(b"GOODBYE\n")
+        conn.close()
+
+
+async def test_on_shutdown_can_say_goodbye() -> None:
+    w = Worker(0, Goodbye(), RuntimeConfig(host=HOST))
+    await w.start()
+    reader, writer = await connect(w.tcp_port)
+    await eventually(lambda: w.stats().active == 1)
+    await w.stop(2.0)
+    assert await read_until_eof(reader) == b"GOODBYE\n"
+    writer.close()
+
+
+class Lingering(RecordingHandler):
+    def on_shutdown(self, conn: Connection) -> None:
+        conn.send(b"finishing up\n")
+
+
+async def test_connections_left_open_by_on_shutdown_hit_the_deadline() -> None:
+    h = Lingering()
+    w = Worker(0, h, RuntimeConfig(host=HOST))
+    await w.start()
+    reader, writer = await connect(w.tcp_port)
+    await eventually(lambda: w.stats().active == 1)
+    began = time.monotonic()
+    await w.stop(0.2)
+    assert time.monotonic() - began >= 0.15
+    assert await reader.readline() == b"finishing up\n"
+    with contextlib.suppress(ConnectionResetError):
+        assert await read_until_eof(reader) == b""
+    assert h.closes() == 1
+    writer.close()
+
+
+async def test_failing_on_shutdown_aborts_the_connection(
+    log_stream: io.StringIO,
+) -> None:
+    class Broken(RecordingHandler):
+        def on_shutdown(self, conn: Connection) -> None:
+            raise RuntimeError("cannot say goodbye")
+
+    w = Worker(0, Broken(), RuntimeConfig(host=HOST))
+    await w.start()
+    reader, writer = await connect(w.tcp_port)
+    await eventually(lambda: w.stats().active == 1)
+    began = time.monotonic()
+    await w.stop(5.0)
+    assert time.monotonic() - began < 1.0
+    assert "cannot say goodbye" in log_stream.getvalue()
+    with contextlib.suppress(ConnectionResetError):
+        await read_until_eof(reader)
+    writer.close()
