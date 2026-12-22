@@ -29,6 +29,12 @@ the selected assignor before SyncGroup delivers each member's share,
 followed by ``on_assign``. A background task heartbeats every
 ``heartbeat_interval_ms``; a pending long-poll is cut short as soon as a
 rebalance is signalled, so the group is not held up by a fetch.
+
+:meth:`Consumer.pause` stops fetching from partitions without giving
+them up: records already buffered for them stay buffered, and poll
+returns them only after :meth:`Consumer.resume`. Heartbeats continue, so
+a paused consumer keeps its membership. A rebalance clears the pauses of
+the partitions it takes away.
 """
 
 from __future__ import annotations
@@ -141,6 +147,7 @@ class Consumer:
         self._assigned: set[TopicPartition] = set()
         self._positions: dict[TopicPartition, int] = {}
         self._buffers: dict[TopicPartition, collections.deque[ConsumerRecord]] = {}
+        self._paused: set[TopicPartition] = set()
         self._closed = False
 
     async def __aenter__(self) -> Consumer:
@@ -186,9 +193,29 @@ class Consumer:
             tp: p for tp, p in self._positions.items() if tp in partitions
         }
         self._buffers = {tp: b for tp, b in self._buffers.items() if tp in partitions}
+        self._paused &= partitions
 
     def assignment(self) -> set[TopicPartition]:
         return set(self._assigned)
+
+    def pause(self, *partitions: TopicPartition) -> None:
+        """Stop fetching from (and returning records of) these partitions."""
+        for tp in partitions:
+            if tp not in self._assigned:
+                raise MQError(
+                    ErrorCode.UNKNOWN_TOPIC_OR_PARTITION, f"{tp} is not assigned"
+                )
+        self._paused.update(partitions)
+
+    def resume(self, *partitions: TopicPartition) -> None:
+        """Undo :meth:`pause`; unknown or unpaused partitions are ignored."""
+        self._paused.difference_update(partitions)
+
+    def paused(self) -> set[TopicPartition]:
+        return set(self._paused)
+
+    def _active(self) -> set[TopicPartition]:
+        return self._assigned - self._paused
 
     def position(self, tp: TopicPartition) -> int | None:
         """Offset of the next record poll() returns for ``tp``, if known."""
@@ -290,12 +317,12 @@ class Consumer:
         deadline = loop.time() + max(timeout_ms, 0) / 1000
         while True:
             await self._before_fetch()
-            if any(self._buffers.values()):
+            if any(b for tp, b in self._buffers.items() if tp not in self._paused):
                 return self._drain(max_records)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return []
-            if not self._assigned:
+            if not self._active():
                 await self._idle(remaining)
                 continue
             await self._ensure_positions()
@@ -308,7 +335,7 @@ class Consumer:
         await self._maybe_auto_commit()
 
     async def _idle(self, wait: float) -> None:
-        """Nothing assigned: wait, but wake early if a rebalance starts."""
+        """Nothing to fetch: wait, but wake early if a rebalance starts."""
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(min(wait, self.fetch_max_wait)):
                 await self._rejoin.wait()
@@ -316,7 +343,7 @@ class Consumer:
     async def _fetch(self, wait: float) -> None:
         requested = {
             tp: self._positions[tp]
-            for tp in sorted(self._assigned)
+            for tp in sorted(self._active())
             if tp in self._positions and not self._buffers.get(tp)
         }
         if not requested:
@@ -422,7 +449,7 @@ class Consumer:
         while len(out) < max_records:
             progressed = False
             for tp, buffered in self._buffers.items():
-                if buffered and len(out) < max_records:
+                if buffered and tp not in self._paused and len(out) < max_records:
                     record = buffered.popleft()
                     out.append(record)
                     self._positions[tp] = record.offset + 1

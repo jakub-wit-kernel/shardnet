@@ -191,3 +191,33 @@ async def test_closed_consumer_refuses_to_poll(bootstrap: str) -> None:
 def test_invalid_reset_policy() -> None:
     with pytest.raises(ValueError, match="auto_offset_reset"):
         Consumer("127.0.0.1:1", auto_offset_reset="sometimes")  # type: ignore[arg-type]
+
+
+async def test_pause_and_resume(bootstrap: str) -> None:
+    await fill(bootstrap, 0, 30)
+    await fill(bootstrap, 1, 30)
+    async with Consumer(bootstrap, auto_offset_reset="earliest") as consumer:
+        consumer.assign([("t", 0), ("t", 1)])
+        first = await consumer.poll(max_records=4)
+        seen = {p: [r.offset for r in first if r.partition == p] for p in (0, 1)}
+        consumer.pause(("t", 1))
+        assert consumer.paused() == {("t", 1)}
+        rest = await poll_until(consumer, 30 - len(seen[0]))
+        assert {r.partition for r in rest} == {0}
+        assert await consumer.poll(timeout_ms=50) == []
+        assert consumer.position(("t", 1)) == len(seen[1])
+        consumer.resume(("t", 1), ("t", 0))
+        assert consumer.paused() == set()
+        later = await poll_until(consumer, 30 - len(seen[1]))
+        assert seen[1] + [r.offset for r in later] == list(range(30))
+        with pytest.raises(MQError):
+            consumer.pause(("t", 9))
+
+
+async def test_reassignment_drops_pauses(bootstrap: str) -> None:
+    async with Consumer(bootstrap) as consumer:
+        consumer.assign([("t", 0), ("t", 1)])
+        consumer.pause(("t", 0), ("t", 1))
+        consumer.assign([("t", 1)])
+        assert consumer.paused() == {("t", 1)}
+        assert await consumer.poll(timeout_ms=30) == []
