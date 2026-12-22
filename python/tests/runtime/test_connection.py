@@ -231,3 +231,35 @@ def test_bytes_out_counts_only_what_left_the_process() -> None:
     snap = shard.snapshot()
     assert snap.bytes_out == 100
     assert snap.pending_out == 0
+
+
+def test_input_limit_closes_the_connection(log_stream: io.StringIO) -> None:
+    h = RecordingHandler(lambda conn, data: 0)
+    shard, conn, t = make(h, max_pending_in=8)
+    t.feed(b"12345678")
+    assert conn.state is State.OPEN
+    assert conn.pending_in == 8
+    t.feed(b"9")
+    assert conn.state is State.DEAD
+    assert t.lost
+    assert h.closes() == 1
+    assert shard.snapshot().closed == 1
+    assert "unconsumed input" in log_stream.getvalue()
+
+
+def test_input_limit_applies_to_what_is_left_after_consuming() -> None:
+    def half(conn: Connection, data: memoryview | bytes) -> int:
+        return len(data) // 2
+
+    _, conn, t = make(RecordingHandler(half), max_pending_in=8)
+    for _ in range(10):
+        t.feed(b"ab")
+    assert conn.state is State.OPEN
+    assert conn.pending_in <= 8
+
+
+def test_input_limit_on_the_first_read() -> None:
+    h = RecordingHandler(lambda conn, data: 0)
+    _, conn, t = make(h, max_pending_in=4, read_chunk=16)
+    t.feed(b"0123456789")
+    assert conn.state is State.DEAD

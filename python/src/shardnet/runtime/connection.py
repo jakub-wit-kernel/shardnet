@@ -187,6 +187,13 @@ class Connection(asyncio.BufferedProtocol):
                 self._in = bytearray(chunk[used:])
         else:
             self._consume_pending(pending, data, used)
+        if self._in is not None and len(self._in) > shard.config.max_pending_in:
+            # A peer that sends what the handler never consumes must not
+            # grow our memory without bound.
+            log.warning(
+                "conn %x: %d unconsumed input bytes, closing", self.id, len(self._in)
+            )
+            self._destroy("input limit")
 
     def connection_lost(self, exc: Exception | None) -> None:
         if exc is not None:
