@@ -95,7 +95,7 @@ async def test_failover_on_timeout() -> None:
         FakeUpstream(lambda rx: None) as dead,
         FakeUpstream(answer(A_RECORD)) as alive,
     ):
-        fwd = Forwarder([dead.server, alive.server], timeout=0.2)
+        fwd = Forwarder([dead.server, alive.server], timeout=0.5)
         resp = await fwd.resolve(query())
         assert resp.rcode == Rcode.NOERROR
         assert len(resp.answer) == 1

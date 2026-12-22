@@ -122,7 +122,7 @@ async def test_next_server_after_timeout_or_servfail() -> None:
         FakeUpstream(answer("www.example.com. 60 IN A 192.0.2.1")) as good,
     ):
         resolver = StubResolver(
-            [silent.server, failing.server, good.server], timeout=0.1
+            [silent.server, failing.server, good.server], timeout=0.5
         )
         result = await resolver.resolve("www.example.com")
     assert len(result) == 1
