@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import random
+from collections import deque
 from typing import Any
 
 import pytest
 
 from shardnet.kv.config import KVConfig
+from shardnet.kv.containers import HashValue, SetValue
 from shardnet.kv.db import Keyspace
 from shardnet.kv.engine import Engine
 from shardnet.kv.resp import ReplyError
@@ -26,6 +28,27 @@ class ManualClock:
 
     def advance(self, ms: int) -> None:
         self.ms += ms
+
+
+def keyspace_state(ks: Keyspace) -> dict[tuple[int, bytes], tuple[Any, int | None]]:
+    """Every key as comparable plain data plus its expiry, for round trips."""
+    out: dict[tuple[int, bytes], tuple[Any, int | None]] = {}
+    for db in ks.dbs:
+        for key, entry in db.data.items():
+            value = entry.value
+            plain: Any
+            if isinstance(value, bytes):
+                plain = value
+            elif isinstance(value, deque):
+                plain = ("list", list(value))
+            elif isinstance(value, HashValue):
+                plain = ("hash", dict(value.items()))
+            elif isinstance(value, SetValue):
+                plain = ("set", set(value.keys()))
+            else:
+                plain = ("zset", value.items())
+            out[(db.index, key)] = (plain, db.expires.get(key))
+    return out
 
 
 @pytest.fixture
