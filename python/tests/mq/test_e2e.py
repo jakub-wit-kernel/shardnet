@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 from collections import defaultdict
+from pathlib import Path
 
 from shardnet.mq import Admin, Broker, Consumer, ConsumerRecord, Producer
 
-from .helpers import wait_for
+from .helpers import start_server, wait_for
 
 TOPIC = "orders"
 PARTITIONS = 4
@@ -95,3 +97,49 @@ async def test_keyed_order_holds_across_producers_and_a_group(
         committed = await admin.committed_offsets("billing")
     ends = {(r.topic, r.partition): r.offset + 1 for r in everything}
     assert committed == ends
+
+
+async def read_all(bootstrap: str, topic: str, count: int) -> list[ConsumerRecord]:
+    async with Consumer(bootstrap, auto_offset_reset="earliest") as consumer:
+        consumer.assign([(topic, 0)])
+        out: list[ConsumerRecord] = []
+        async with asyncio.timeout(10):
+            while len(out) < count:
+                out += await consumer.poll(timeout_ms=100)
+        assert await consumer.poll(timeout_ms=50) == []
+        return out
+
+
+async def test_broker_recovers_from_a_kill_and_a_torn_write(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    server = await start_server(data)
+    try:
+        async with Admin(server.bootstrap) as admin:
+            await admin.create_topic("ledger", 1)
+        async with Producer(server.bootstrap, acks=-1, linger_ms=0) as producer:
+            for i in range(50):
+                await (await producer.send("ledger", b"entry-%02d" % i))
+    finally:
+        server.proc.send_signal(signal.SIGKILL)
+        await server.proc.wait()
+
+    # The kill left no clean shutdown; cut the last batch short as if the
+    # machine had died mid-write, and leave the stale lock file in place.
+    (segment,) = (data / "topics" / "ledger" / "0").glob("*.log")
+    with segment.open("r+b") as f:
+        f.truncate(segment.stat().st_size - 7)
+
+    server = await start_server(data)
+    try:
+        survivors = await read_all(server.bootstrap, "ledger", 49)
+        assert [r.value for r in survivors] == [b"entry-%02d" % i for i in range(49)]
+        async with Producer(server.bootstrap, acks=-1) as producer:
+            meta = await (await producer.send("ledger", b"after"))
+        assert meta.offset == 49
+        tail = await read_all(server.bootstrap, "ledger", 50)
+        assert tail[-1].value == b"after"
+        assert await server.terminate() == 0
+    finally:
+        if server.proc.returncode is None:
+            server.proc.kill()
+            await server.proc.wait()
