@@ -7,7 +7,12 @@ from typing import Any
 
 import pytest
 
-from shardnet.bench.scenario import load_scenario, parse_scenario, pick_port
+from shardnet.bench.scenario import (
+    load_scenario,
+    parse_scenario,
+    pick_port,
+    with_overrides,
+)
 from shardnet.common.errors import ConfigError
 
 BASIC = """
@@ -189,3 +194,16 @@ def test_matrix_validation(text: str, key: str) -> None:
     with pytest.raises(ConfigError) as info:
         parse(text)
     assert info.value.key == key
+
+
+def test_overrides_apply_to_every_run() -> None:
+    sc = with_overrides(parse(BASIC), {"duration": "1s", "warmup": "0"})
+    assert all(r.workload({"tcp": 1, "udp": 2}).duration == 1.0 for r in sc.runs)
+    assert sc.runs[0].workload({"tcp": 1}).conns == 1  # untouched settings stay
+
+
+def test_overrides_are_validated() -> None:
+    with pytest.raises(ConfigError, match="conns"):
+        with_overrides(parse(BASIC), {"conns": "0"})
+    with pytest.raises(ConfigError, match="names"):
+        with_overrides(parse(BASIC), {"name": "x"})

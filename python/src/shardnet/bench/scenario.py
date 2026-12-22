@@ -36,7 +36,14 @@ from shardnet.common.errors import ConfigError
 
 from .workload import Workload
 
-__all__ = ["RunSpec", "Scenario", "TargetSpec", "load_scenario", "parse_scenario"]
+__all__ = [
+    "RunSpec",
+    "Scenario",
+    "TargetSpec",
+    "load_scenario",
+    "parse_scenario",
+    "with_overrides",
+]
 
 _PORT_REF = re.compile(r"^\{(\w+)\}$")
 _TOP_KEYS = {"name", "description", "target", "defaults", "runs", "matrix"}
@@ -225,3 +232,17 @@ def load_scenario(path: str | Path) -> Scenario:
     if not scenario.name:
         scenario = dataclasses.replace(scenario, name=p.stem)
     return scenario
+
+
+def with_overrides(scenario: Scenario, overrides: Mapping[str, Any]) -> Scenario:
+    """``scenario`` with ``overrides`` applied to every run, revalidated.
+
+    This is how a CI job shortens a scenario (``duration=1s``) without
+    editing the file.
+    """
+    if "name" in overrides:
+        raise ConfigError("name", "run names cannot be overridden")
+    runs = tuple(RunSpec(r.name, {**r.settings, **overrides}) for r in scenario.runs)
+    for run in runs:
+        run.workload()
+    return dataclasses.replace(scenario, runs=runs)
