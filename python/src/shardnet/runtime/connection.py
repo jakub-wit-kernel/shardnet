@@ -244,10 +244,15 @@ class Connection(asyncio.BufferedProtocol):
         """Run ``on_close`` once, update counters and drop the transport."""
         if self._state is State.FINAL or self._state is State.DEAD:
             return
+        # on_close may call send() or close(). A send can fail on a reset
+        # socket and would close again from inside on_close, so FINAL
+        # rejects both until the connection is gone.
         self._state = State.FINAL
         shard = self._shard
         try:
             shard.handler.on_close(self)
+        except ConnectionClosedError:
+            log.debug("conn %x: send from on_close rejected", self.id)
         except Exception:
             log.exception("on_close failed for conn %x", self.id)
         log.debug("conn %x closed (%s)", self.id, why)
