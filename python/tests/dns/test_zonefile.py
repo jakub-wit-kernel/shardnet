@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from shardnet.dns.constants import RRClass, RRType
@@ -8,7 +10,7 @@ from shardnet.dns.errors import ZoneSyntaxError
 from shardnet.dns.message import ResourceRecord
 from shardnet.dns.name import Name
 from shardnet.dns.rdata import MX, SOA, TXT
-from shardnet.dns.zonefile import parse_zone_text
+from shardnet.dns.zonefile import MAX_INCLUDE_DEPTH, ZoneReader, parse_zone_text
 
 ORIGIN = Name.from_text("example.com.")
 
@@ -194,3 +196,100 @@ _sip._tcp SRV 0 0 5060 sip
         RRType.SOA, RRType.NS, RRType.A, RRType.AAAA, RRType.CNAME,
         RRType.PTR, RRType.MX, RRType.TXT, RRType.SRV, RRType.CAA,
     }  # fmt: skip
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def read_file(
+    path: Path, base: Path, origin: Name | None = ORIGIN
+) -> list[ResourceRecord]:
+    reader = ZoneReader(base_dir=base)
+    reader.read_file(path, origin)
+    return reader.records
+
+
+def test_include_with_its_own_origin(tmp_path: Path) -> None:
+    write(tmp_path / "hosts.inc", "web A 192.0.2.80\n")
+    main = write(
+        tmp_path / "main.zone",
+        "$TTL 60\n$INCLUDE hosts.inc sub\nafter A 192.0.2.1\n  TXT x\n",
+    )
+    rrs = read_file(main, tmp_path)
+    assert [rr.name.to_text() for rr in rrs] == [
+        "web.sub.example.com.",
+        "after.example.com.",
+        "after.example.com.",
+    ]
+    assert rrs[0].ttl == 60
+
+
+def test_include_does_not_change_the_parent_origin(tmp_path: Path) -> None:
+    write(tmp_path / "inc/part.zone", "$ORIGIN elsewhere.org.\nx A 192.0.2.1\n")
+    main = write(
+        tmp_path / "main.zone", '$TTL 1\n$INCLUDE "inc/part.zone"\ny A 192.0.2.2\n'
+    )
+    names = [rr.name.to_text() for rr in read_file(main, tmp_path)]
+    assert names == ["x.elsewhere.org.", "y.example.com."]
+
+
+def test_errors_in_included_files_name_that_file(tmp_path: Path) -> None:
+    write(tmp_path / "bad.inc", "ok A 192.0.2.1\nbad A nope\n")
+    main = write(tmp_path / "main.zone", "$TTL 1\n$INCLUDE bad.inc\n")
+    with pytest.raises(ZoneSyntaxError) as info:
+        read_file(main, tmp_path)
+    assert info.value.source.endswith("bad.inc")
+    assert info.value.line == 2
+
+
+def test_include_cannot_escape_the_base_directory(tmp_path: Path) -> None:
+    base = tmp_path / "zones"
+    write(tmp_path / "secret.txt", "x A 192.0.2.1\n")
+    main = write(base / "main.zone", "$TTL 1\n$INCLUDE ../secret.txt\n")
+    with pytest.raises(ZoneSyntaxError, match="outside"):
+        read_file(main, base)
+    absolute = write(base / "abs.zone", f"$INCLUDE {tmp_path / 'secret.txt'}\n")
+    with pytest.raises(ZoneSyntaxError, match="outside"):
+        read_file(absolute, base)
+
+
+def test_include_symlink_out_of_the_base_is_refused(tmp_path: Path) -> None:
+    base = tmp_path / "zones"
+    write(tmp_path / "secret.txt", "x A 192.0.2.1\n")
+    base.mkdir()
+    (base / "link.inc").symlink_to(tmp_path / "secret.txt")
+    main = write(base / "main.zone", "$TTL 1\n$INCLUDE link.inc\n")
+    with pytest.raises(ZoneSyntaxError, match="outside"):
+        read_file(main, base)
+
+
+def test_include_loop(tmp_path: Path) -> None:
+    write(tmp_path / "a.inc", "$INCLUDE b.inc\n")
+    write(tmp_path / "b.inc", "$INCLUDE a.inc\n")
+    main = write(tmp_path / "main.zone", "$INCLUDE a.inc\n")
+    with pytest.raises(ZoneSyntaxError, match="loop"):
+        read_file(main, tmp_path)
+
+
+def test_include_depth_limit(tmp_path: Path) -> None:
+    for i in range(MAX_INCLUDE_DEPTH + 1):
+        write(tmp_path / f"{i}.inc", f"$INCLUDE {i + 1}.inc\n")
+    main = write(tmp_path / "main.zone", "$INCLUDE 0.inc\n")
+    with pytest.raises(ZoneSyntaxError, match="deeper"):
+        read_file(main, tmp_path)
+
+
+def test_include_missing_file(tmp_path: Path) -> None:
+    main = write(tmp_path / "main.zone", "\n$INCLUDE nope.inc\n")
+    with pytest.raises(ZoneSyntaxError, match=r"main\.zone:2: cannot read 'nope\.inc'"):
+        read_file(main, tmp_path)
+
+
+def test_include_without_base_dir_or_arguments() -> None:
+    with pytest.raises(ZoneSyntaxError, match="base directory"):
+        records("$INCLUDE x.inc\n")
+    with pytest.raises(ZoneSyntaxError, match="file name"):
+        records("$INCLUDE\n")
