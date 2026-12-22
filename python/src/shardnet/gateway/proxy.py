@@ -47,6 +47,7 @@ from shardnet.http.wire import (
     reason_phrase,
 )
 
+from .cidr import CidrSet
 from .clientip import client_address
 from .endpoint import Endpoint
 from .forwarding import (
@@ -312,6 +313,13 @@ def _noop() -> None:
     return None
 
 
+def _admitted(client_ip: str, allow: CidrSet, deny: CidrSet) -> bool:
+    """Deny wins; a non-empty allow list admits only its members."""
+    if client_ip in deny:
+        return False
+    return not allow or client_ip in allow
+
+
 class _ResponseBody:
     """The upstream response body, streamed to the client by the server."""
 
@@ -424,6 +432,9 @@ class Proxy:
         scope.client_ip = client_address(
             peer, request.headers.getall("x-forwarded-for"), state.trusted
         )
+        if not _admitted(scope.client_ip, state.allow, state.deny):
+            self._reject(scope, "access")
+            raise GatewayError(403, "client address is not allowed")
         try:
             path = normalize(request.raw_path, request.query_string)
         except PathError as e:
@@ -433,7 +444,26 @@ class Proxy:
             raise GatewayError(404, "no route matches this request")
         scope.route = route.name
         scope.upstream = route.upstream.name
+        self._apply_policies(route, request, scope)
         return await self._forward(state, route, request, path, scope)
+
+    def _reject(self, scope: _Scope, reason: str) -> None:
+        if self._metrics is not None:
+            self._metrics.rejected.labels(scope.route, reason).inc()
+
+    def _apply_policies(self, route: Route, request: Request, scope: _Scope) -> None:
+        """Refuse the request if a route policy says so."""
+        if not _admitted(scope.client_ip, route.allow, route.deny):
+            self._reject(scope, "access")
+            raise GatewayError(403, "client address is not allowed on this route")
+        allowed = route.allowed_methods
+        if allowed and request.method not in allowed:
+            self._reject(scope, "method")
+            raise GatewayError(
+                405,
+                f"method {request.method} is not allowed on this route",
+                [("Allow", ", ".join(sorted(allowed)))],
+            )
 
     def _upstream_headers(
         self, state: GatewayState, request: Request, rid: str
