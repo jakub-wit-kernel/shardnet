@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from shardnet.common.errors import ProtocolError, ShardnetError
 
-__all__ = ["DnsError", "TextError", "WireError", "ZoneSyntaxError"]
+__all__ = ["DnsError", "TextError", "WireError", "ZoneError", "ZoneSyntaxError"]
 
 
 class DnsError(ShardnetError):
@@ -33,3 +33,12 @@ class ZoneSyntaxError(TextError):
         self.source = source
         self.line = line
         self.message = message
+
+
+class ZoneError(DnsError):
+    """Zone data is inconsistent: every problem found is in ``problems``."""
+
+    def __init__(self, origin: str, problems: list[str]) -> None:
+        super().__init__(f"zone {origin}: " + "; ".join(problems))
+        self.origin = origin
+        self.problems = problems
