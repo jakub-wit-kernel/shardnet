@@ -37,7 +37,7 @@ from .outlier import OutlierDetector, OutlierPolicy
 from .pool import ConnectionPool
 from .ratelimit import KeyedLimiter
 from .retry import Backoff, RetryBudget
-from .routing import RouteTable
+from .routing import Match, RouteTable
 
 __all__ = ["EjectHook", "GatewayState", "Route", "UpstreamGroup"]
 
@@ -124,6 +124,7 @@ class Route:
     """A route with its upstream and policies resolved."""
 
     config: RouteConfig
+    match: Match
     upstream: UpstreamGroup
     allow: CidrSet
     deny: CidrSet
@@ -205,11 +206,13 @@ class GatewayState:
             )
         self.limiters = {p.name: _limiter(p) for p in config.rate_limits}
         policies = {p.name: p for p in config.rate_limits}
-        routes: list[tuple[Any, Route]] = []
+        routes: list[tuple[Match, Route]] = []
         for rc in config.routes:
             policy = policies.get(rc.rate_limit) if rc.rate_limit else None
+            matcher = route_match(rc)
             route = Route(
                 config=rc,
+                match=matcher,
                 upstream=self.upstreams[rc.upstream],
                 allow=CidrSet(rc.allow),
                 deny=CidrSet(rc.deny),
@@ -222,7 +225,7 @@ class GatewayState:
                 ),
                 backoff=Backoff(rc.retry_backoff, rc.retry_backoff_max, rng),
             )
-            routes.append((route_match(rc), route))
+            routes.append((matcher, route))
         self.routes: RouteTable[Route] = RouteTable(routes)
 
     def _endpoint(self, up: UpstreamConfig, address: str, weight: int) -> Endpoint:

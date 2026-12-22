@@ -1,0 +1,593 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The reverse proxy: a :mod:`shardnet.http` handler that forwards requests.
+
+For each request :class:`Proxy` takes the current
+:class:`~.state.GatewayState` once (a reload swaps it for new requests
+while this one finishes on the old one), matches a route and forwards
+the request to an endpoint of the route's upstream.
+
+Bodies stream in both directions. The request body is copied from the
+server's :class:`~shardnet.http.flow.ByteStream` to the upstream socket
+by an upload task that waits for the upstream to drain, so a slow
+upstream pauses reading from the client. The response is handed back
+to the server as a streamed body whose chunks are read from the
+upstream connection's own ByteStream, so a slow client pauses reading
+from the upstream. Neither direction ever holds a whole body.
+
+Every resource a request holds (the upstream connection, the
+endpoint's in-flight count, metrics) is released exactly once, either
+when the response body ends or when the server closes it. A response
+whose body the server never starts (the client vanished before the
+head could be written) is reclaimed by a watchdog timer.
+
+Failures map to status codes with a JSON error body: no route 404,
+nothing available 503, connect failures and broken or invalid
+upstream responses 502, timeouts 504.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections.abc import AsyncIterator, Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from shardnet.common.log import get_logger
+from shardnet.http.errors import HttpError
+from shardnet.http.flow import ByteStream
+from shardnet.http.headers import Headers
+from shardnet.http.message import Request, Response
+from shardnet.http.parser import ResponseHead
+from shardnet.http.wire import (
+    LAST_CHUNK,
+    encode_chunk,
+    encode_request_head,
+    reason_phrase,
+)
+
+from .clientip import client_address
+from .endpoint import Endpoint
+from .forwarding import (
+    REQUEST_ID_HEADER,
+    add_forwarding,
+    add_via,
+    request_id,
+    strip_hop_by_hop,
+)
+from .metrics import NO_ROUTE, GatewayMetrics
+from .paths import PathError, RequestPath, normalize
+from .pool import ConnectionPool
+from .retry import Attempt, Failure
+from .state import GatewayState, Route
+from .upstream import (
+    ConnectError,
+    UpstreamConnection,
+    UpstreamError,
+    UpstreamProtocolError,
+    UpstreamResetError,
+)
+
+__all__ = ["GatewayError", "Proxy", "error_response"]
+
+log = get_logger("gateway")
+
+
+class GatewayError(Exception):
+    """A request the gateway answers itself, with ``status`` and a reason."""
+
+    def __init__(
+        self, status: int, detail: str, headers: Iterable[tuple[str, str]] = ()
+    ) -> None:
+        super().__init__(f"{status} {detail}")
+        self.status = status
+        self.detail = detail
+        self.headers = list(headers)
+
+
+class _AttemptFailedError(Exception):
+    """One upstream attempt failed in a way a retry might fix."""
+
+    def __init__(self, failure: Failure, error: GatewayError) -> None:
+        super().__init__(error.detail)
+        self.failure = failure
+        self.error = error
+
+
+class _ClientBodyError(Exception):
+    """Reading the request body from the client failed."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+
+
+class _BodyAbortedError(ConnectionAbortedError):
+    """The upstream response body broke after its head was sent.
+
+    A ConnectionError, so the server closes the client connection
+    without logging a traceback: the client sees a truncated body.
+    """
+
+
+def error_response(
+    status: int, detail: str, rid: str, headers: Iterable[tuple[str, str]] = ()
+) -> Response:
+    """The JSON error body the gateway sends for its own errors."""
+    response = Response.json(
+        {
+            "error": {
+                "status": status,
+                "reason": reason_phrase(status),
+                "detail": detail,
+                "request_id": rid,
+            }
+        },
+        status=status,
+    )
+    response.headers.set("Cache-Control", "no-store")
+    for name, value in headers:
+        response.headers.add(name, value)
+    return response
+
+
+class _Scope:
+    """Request-wide bookkeeping, finished exactly once."""
+
+    def __init__(
+        self, metrics: GatewayMetrics | None, clock: Callable[[], float], rid: str
+    ) -> None:
+        self.metrics = metrics
+        self.request_id = rid
+        self.client_ip = ""
+        self.clock = clock
+        self.started = clock()
+        self.route = NO_ROUTE
+        self.upstream = NO_ROUTE
+        self.status = 0
+        self.cleanups: list[Callable[[], None]] = []
+        self.done = False
+        if metrics is not None:
+            metrics.active_requests.inc()
+
+    def finish(self) -> None:
+        if self.done:
+            return
+        self.done = True
+        for cleanup in reversed(self.cleanups):
+            cleanup()
+        if self.metrics is not None:
+            self.metrics.active_requests.dec()
+            elapsed = self.clock() - self.started
+            self.metrics.observe(self.route, self.upstream, self.status, elapsed)
+
+
+class _ClientBody:
+    """The request body as an iterator, bounded by the route's limit."""
+
+    def __init__(self, stream: ByteStream, limit: int, attempt: Attempt) -> None:
+        self._stream = stream
+        self._limit = limit
+        self._attempt = attempt
+        self._seen = 0
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._chunks()
+
+    async def _chunks(self) -> AsyncIterator[bytes]:
+        while True:
+            try:
+                chunk = await self._stream.read()
+            except HttpError as e:
+                raise _ClientBodyError(e.status, e.detail) from None
+            except ConnectionError:
+                raise _ClientBodyError(400, "client went away mid-body") from None
+            if not chunk:
+                return
+            self._attempt.body_started = True
+            self._seen += len(chunk)
+            if self._limit and self._seen > self._limit:
+                raise _ClientBodyError(413, f"request body exceeds {self._limit} bytes")
+            yield chunk
+
+
+@dataclass(eq=False)
+class _Call:
+    """Everything one proxied request carries from attempt to attempt."""
+
+    state: GatewayState
+    route: Route
+    request: Request
+    target: str
+    headers: Headers
+    """Upstream request fields, without Host (that depends on the endpoint)."""
+    attempt: Attempt
+    body: _ClientBody | None
+    chunked: bool
+    hash_key: str | None
+    scope: _Scope
+
+
+class _Exchange:
+    """One request/response on an upstream connection, and its cleanup."""
+
+    def __init__(
+        self, conn: UpstreamConnection, pool: ConnectionPool, endpoint: Endpoint
+    ) -> None:
+        self.conn = conn
+        self.pool = pool
+        self.endpoint = endpoint
+        self.upload: asyncio.Task[None] | None = None
+        self.done = False
+
+    async def send(self, call: _Call, headers: Headers) -> ResponseHead:
+        """Write the request and wait for the response head."""
+        conn = self.conn
+        request = call.request
+        conn.begin(request.method)
+        conn.write(encode_request_head(request.method, call.target, headers))
+        call.attempt.sent = True
+        if call.body is not None:
+            self.upload = asyncio.get_running_loop().create_task(
+                self._send_body(call.body, call.chunked)
+            )
+        head = asyncio.ensure_future(conn.response_head())
+        try:
+            return await self._wait_head(head, call.route.config.response_timeout)
+        finally:
+            if not head.done():
+                head.cancel()
+
+    async def _wait_head(
+        self, head: asyncio.Future[ResponseHead], limit: float
+    ) -> ResponseHead:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + limit
+        pending: set[asyncio.Future[Any]] = {head}
+        if self.upload is not None:
+            pending.add(self.upload)
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if head in done:
+                return head.result()
+            if not done:
+                raise TimeoutError
+            # The upload ended first. A client-side failure ends the
+            # exchange; an upstream-side one shows up on the head too.
+            for task in done:
+                pending.discard(task)
+                exc = task.exception()
+                if isinstance(exc, _ClientBodyError):
+                    raise exc
+
+    async def _send_body(self, body: _ClientBody, chunked: bool) -> None:
+        conn = self.conn
+        async for chunk in body:
+            conn.write(encode_chunk(chunk) if chunked else chunk)
+            await conn.drain()
+        if chunked:
+            conn.write(LAST_CHUNK)
+
+    async def _stop_upload(self) -> bool:
+        """Stop the upload if it is still running; True if it had completed."""
+        upload = self.upload
+        if upload is None:
+            return True
+        if not upload.done():
+            upload.cancel()
+            # Wait for it, so the server does not read the client body
+            # while this task is still reading it.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await upload
+            return False
+        return not upload.cancelled() and upload.exception() is None
+
+    async def finish(self) -> None:
+        """The response was read to its end: park the connection if possible."""
+        if self.done:
+            return
+        self.done = True
+        complete = await self._stop_upload()
+        reusable = self.conn.finish() and complete
+        self.pool.release(self.conn, reusable)
+        self.endpoint.inflight -= 1
+
+    async def abort(self) -> None:
+        """Something broke: drop the connection."""
+        if self.done:
+            return
+        self.done = True
+        await self._stop_upload()
+        self.pool.discard(self.conn)
+        self.endpoint.inflight -= 1
+
+
+class _ResponseBody:
+    """The upstream response body, streamed to the client by the server."""
+
+    def __init__(
+        self,
+        exchange: _Exchange,
+        read_timeout: float,
+        on_close: Callable[[], None],
+    ) -> None:
+        self._exchange = exchange
+        self._body = exchange.conn.body
+        self._read_timeout = read_timeout
+        self._on_close = on_close
+        self._closed = False
+        # The server iterates right after writing the head; if it never
+        # starts, the client is gone and nobody will close us.
+        loop = asyncio.get_running_loop()
+        self._watchdog: asyncio.TimerHandle | None = loop.call_later(
+            read_timeout, self._abandoned
+        )
+        self._reaper: asyncio.Task[None] | None = None
+
+    def __aiter__(self) -> _ResponseBody:
+        return self
+
+    async def __anext__(self) -> bytes:
+        self._cancel_watchdog()
+        try:
+            chunk = await asyncio.wait_for(self._body.read(), self._read_timeout)
+        except TimeoutError:
+            await self._close(ok=False)
+            raise _BodyAbortedError("upstream response body stalled") from None
+        except UpstreamError as e:
+            await self._close(ok=False)
+            raise _BodyAbortedError(str(e)) from None
+        if not chunk:
+            await self._close(ok=True)
+            raise StopAsyncIteration
+        return chunk
+
+    async def aclose(self) -> None:
+        """Called by the server once it is done with the body, in all cases."""
+        await self._close(ok=self._body.at_eof)
+
+    async def _close(self, ok: bool) -> None:
+        self._cancel_watchdog()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if ok:
+                await self._exchange.finish()
+            else:
+                await self._exchange.abort()
+        finally:
+            self._on_close()
+
+    def _cancel_watchdog(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
+
+    def _abandoned(self) -> None:
+        self._watchdog = None
+        self._reaper = asyncio.get_running_loop().create_task(self._close(ok=False))
+
+
+class Proxy:
+    """The gateway's request handler."""
+
+    def __init__(
+        self,
+        state: Callable[[], GatewayState],
+        *,
+        metrics: GatewayMetrics | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._state = state
+        self._metrics = metrics
+        self._clock = clock
+
+    async def __call__(self, request: Request) -> Response:
+        state = self._state()
+        rid = request_id(request.headers)
+        scope = _Scope(self._metrics, self._clock, rid)
+        response: Response | None = None
+        try:
+            try:
+                response = await self._route(state, request, scope)
+            except GatewayError as e:
+                response = error_response(e.status, e.detail, rid, e.headers)
+            response.headers.set(REQUEST_ID_HEADER, rid)
+            scope.status = response.status
+            return response
+        finally:
+            if response is None:
+                scope.status = 499  # the client went away while we waited
+            if response is None or not isinstance(response.stream, _ResponseBody):
+                scope.finish()
+
+    async def _route(
+        self, state: GatewayState, request: Request, scope: _Scope
+    ) -> Response:
+        peer = request.client[0] if request.client else None
+        scope.client_ip = client_address(
+            peer, request.headers.getall("x-forwarded-for"), state.trusted
+        )
+        try:
+            path = normalize(request.raw_path, request.query_string)
+        except PathError as e:
+            raise GatewayError(400, str(e)) from None
+        route = state.routes.match(request.host, path, request.method, request.headers)
+        if route is None:
+            raise GatewayError(404, "no route matches this request")
+        scope.route = route.name
+        scope.upstream = route.upstream.name
+        return await self._forward(state, route, request, path, scope)
+
+    def _upstream_headers(
+        self, state: GatewayState, request: Request, rid: str
+    ) -> Headers:
+        """Request fields for the upstream, except Host (set per attempt)."""
+        peer = request.client[0] if request.client else None
+        headers = strip_hop_by_hop(request.headers)
+        headers.remove("Host")
+        headers.remove("Expect")  # the server sent 100 Continue if needed
+        add_forwarding(
+            headers,
+            peer=peer or "unknown",
+            peer_trusted=peer is not None and peer in state.trusted,
+            host=request.host,
+        )
+        add_via(headers, request.version, state.config.via)
+        headers.set(REQUEST_ID_HEADER, rid)
+        if "transfer-encoding" in request.headers:
+            headers.set("Transfer-Encoding", "chunked")
+        elif "content-length" in request.headers:
+            headers.set("Content-Length", request.headers["content-length"])
+        return headers
+
+    def _host_header(self, route: Route, request: Request, ep: Endpoint) -> str:
+        policy = route.config.host_header
+        if policy == "rewrite" and route.config.host_rewrite:
+            return route.config.host_rewrite
+        if policy == "preserve" and request.host:
+            return request.host
+        return ep.host if ep.port == 80 else ep.key
+
+    async def _forward(
+        self,
+        state: GatewayState,
+        route: Route,
+        request: Request,
+        path: RequestPath,
+        scope: _Scope,
+    ) -> Response:
+        cfg = route.config
+        upstream = route.upstream
+        chunked = "transfer-encoding" in request.headers
+        length = int(request.headers.get("content-length") or 0)
+        attempt = Attempt(request.method)
+        replacement = None
+        if cfg.strip_prefix:
+            replacement = ""
+        elif cfg.rewrite_prefix is not None:
+            replacement = cfg.rewrite_prefix
+        key = None
+        if upstream.hash_key is not None:
+            key = upstream.hash_key.extract(
+                scope.client_ip, request.headers, request.cookies
+            )
+        call = _Call(
+            state=state,
+            route=route,
+            request=request,
+            target=path.target(route.match.strip_segments, replacement),
+            headers=self._upstream_headers(state, request, scope.request_id),
+            attempt=attempt,
+            body=(
+                _ClientBody(request.body, cfg.max_body, attempt)
+                if chunked or length
+                else None
+            ),
+            chunked=chunked,
+            hash_key=key,
+            scope=scope,
+        )
+        ep = upstream.pick(self._clock(), set(), key)
+        if ep is None:
+            raise GatewayError(
+                503, f"upstream {upstream.name!r} has no available endpoint"
+            )
+        try:
+            return await self._attempt(call, ep)
+        except _AttemptFailedError as e:
+            raise e.error from None
+
+    async def _attempt(self, call: _Call, ep: Endpoint) -> Response:
+        route, request = call.route, call.request
+        upstream = route.upstream
+        name = upstream.name
+        pool = call.state.pools[ep.key]
+        ep.requests += 1
+        ep.inflight += 1
+        try:
+            conn, reused = await pool.acquire(route.config.connect_timeout)
+        except ConnectError as e:
+            ep.inflight -= 1
+            ep.failures += 1
+            upstream.outlier.connect_failure(ep, self._clock())
+            log.info("upstream %s endpoint %s: %s", name, ep.key, e)
+            status = 504 if e.timed_out else 502
+            what = "timed out connecting to" if e.timed_out else "could not connect to"
+            raise _AttemptFailedError(
+                Failure.CONNECT, GatewayError(status, f"{what} upstream {name!r}")
+            ) from None
+        exchange = _Exchange(conn, pool, ep)
+        headers = Headers([("Host", self._host_header(route, request, ep))])
+        for field_name, value in call.headers.items():
+            headers.add(field_name, value)
+        sent_at = self._clock()
+        try:
+            head = await exchange.send(call, headers)
+        except BaseException as exc:
+            await exchange.abort()
+            raise self._attempt_error(exc, route, ep, reused) from None
+        if head.status == 101:
+            await exchange.abort()
+            raise GatewayError(502, f"upstream {name!r} switched protocols unasked")
+        now = self._clock()
+        if self._metrics is not None:
+            self._metrics.upstream_latency.labels(name).observe(now - sent_at)
+        if head.status >= 500:
+            ep.failures += 1
+            upstream.outlier.server_error(ep, now)
+        else:
+            upstream.outlier.success(ep)
+        stream = _ResponseBody(exchange, route.config.read_timeout, call.scope.finish)
+        return Response.streaming(
+            stream,
+            status=head.status,
+            headers=self._response_headers(call.state, request, head),
+        )
+
+    def _attempt_error(
+        self, exc: BaseException, route: Route, ep: Endpoint, reused: bool
+    ) -> BaseException:
+        """Map an exception from an attempt to what the proxy raises."""
+        name = route.upstream.name
+        if isinstance(exc, _ClientBodyError):
+            return GatewayError(exc.status, str(exc))
+        if isinstance(exc, TimeoutError):
+            failure = Failure.TIMEOUT
+            error = GatewayError(
+                504,
+                f"upstream {name!r} did not answer within "
+                f"{route.config.response_timeout:g}s",
+            )
+        elif isinstance(exc, UpstreamProtocolError):
+            failure = Failure.RESET
+            error = GatewayError(502, f"upstream {name!r} sent an invalid response")
+        elif isinstance(exc, UpstreamResetError):
+            failure = Failure.RESET
+            error = GatewayError(502, f"upstream {name!r} closed the connection")
+        else:
+            return exc
+        log.info("upstream %s endpoint %s: %s", name, ep.key, error.detail)
+        if not (reused and failure is Failure.RESET):
+            # A parked connection the upstream closed is a race, not a fault.
+            ep.failures += 1
+            route.upstream.outlier.server_error(ep, self._clock())
+        return _AttemptFailedError(failure, error)
+
+    def _response_headers(
+        self, state: GatewayState, request: Request, head: ResponseHead
+    ) -> Headers:
+        headers = strip_hop_by_hop(head.headers)
+        add_via(headers, head.version, state.config.via)
+        if head.content_length is not None:
+            headers.set("Content-Length", str(head.content_length))
+        elif request.method == "HEAD" and "content-length" in head.headers:
+            headers.set("Content-Length", head.headers["content-length"])
+        return headers

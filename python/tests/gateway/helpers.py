@@ -5,8 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
+import tomllib
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 
+from shardnet.gateway.config import parse_config
+from shardnet.gateway.metrics import GatewayMetrics
+from shardnet.gateway.proxy import Proxy
+from shardnet.gateway.state import GatewayState
+from shardnet.http.agent import ClientConfig, HttpClient
 from shardnet.http.httpd import HttpServer, ServerConfig
 from shardnet.http.message import Handler
 from shardnet.http.parser import Limits
@@ -99,9 +107,53 @@ async def wait_for(predicate: Callable[[], bool], within: float = TIMEOUT) -> No
 
 def closed_port() -> int:
     """A port with nothing listening on it (connections are refused)."""
-    import socket
-
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port: int = sock.getsockname()[1]
     return port
+
+
+@dataclass
+class RunningGateway:
+    """A gateway serving one config on 127.0.0.1."""
+
+    server: HttpServer
+    state: GatewayState
+    metrics: GatewayMetrics
+
+    @property
+    def port(self) -> int:
+        return self.server.port
+
+    def url(self, path: str = "/") -> str:
+        return f"http://127.0.0.1:{self.port}{path}"
+
+
+@contextlib.asynccontextmanager
+async def running_gateway(toml: str) -> AsyncIterator[RunningGateway]:
+    """Run a Proxy for the config ``toml`` behind a shardnet.http server."""
+    state = GatewayState(parse_config(tomllib.loads(toml)))
+    metrics = GatewayMetrics()
+    proxy = Proxy(lambda: state, metrics=metrics)
+    config = ServerConfig(limits=Limits(max_body=None), server_name=None)
+    server = HttpServer(proxy, "127.0.0.1", 0, config=config)
+    await server.start()
+    try:
+        yield RunningGateway(server, state, metrics)
+    finally:
+        await server.stop(drain=1.0)
+        for pool in state.pools.values():
+            pool.retire()
+
+
+def upstream_toml(name: str, *ports: int, extra: str = "") -> str:
+    """An [[upstreams]] table with endpoints on 127.0.0.1."""
+    endpoints = ", ".join(f'{{ address = "127.0.0.1:{p}" }}' for p in ports)
+    return f'[[upstreams]]\nname = "{name}"\nendpoints = [{endpoints}]\n{extra}\n'
+
+
+def client() -> HttpClient:
+    """An HTTP client for talking to the gateway in tests."""
+    return HttpClient(
+        ClientConfig(decompress=False, read_timeout=TIMEOUT, max_redirects=0)
+    )
