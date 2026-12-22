@@ -149,6 +149,8 @@ class KVConfig:
     appendonly: bool = False
     appendfilename: str = "appendonly.aof"
     appendfsync: Literal["always", "everysec", "no"] = "everysec"
+    # Load an AOF whose last command was cut short, dropping that command.
+    aof_load_truncated: bool = True
     # Rewrite the AOF once it grew this many percent over its size after
     # the last rewrite, if it is at least the minimum size; 0 disables.
     auto_aof_rewrite_percentage: int = 100

@@ -244,8 +244,10 @@ def test_partial_writes_are_resumed(
     [
         (encode_command("NOSUCH", "x"), "unknown command 'NOSUCH'"),
         (b"*1\r\n$x\r\n", "bad file format near offset 0"),
-        (encode_command("SET", "a", "1") + b"*3\r\n$3\r\nSET", "incomplete command"),
-        (encode_command("MULTI") + encode_command("SET", "a", "1"), "incomplete"),
+        (
+            encode_command("PING") + b"*1\r\n$x\r\n" + encode_command("PING"),
+            "bad file format near offset 14",
+        ),
     ],
 )
 def test_load_errors(
@@ -267,3 +269,70 @@ async def test_shutdown_syncs_and_closes(
     assert h.engine.persistence.aof is None
     await asyncio.sleep(0)
     assert logged(h.engine.persistence.aof_path)[-1] == as_bytes("SET", "a", "1")
+
+
+UNITS = [
+    [["SET", "a", "1"]],
+    [["MULTI"], ["SET", "b", "2"], ["INCR", "a"], ["EXEC"]],
+    [["SET", "c", "3"]],
+    [["SELECT", "1"]],
+    [["RPUSH", "l", "x", "y"]],
+]
+
+
+def unit_bytes(unit: list[list[str]]) -> bytes:
+    return b"".join(encode_command(*argv) for argv in unit)
+
+
+def expected_state(units: list[list[list[str]]], clock: ManualClock) -> Any:
+    h = Harness(Engine(clock=clock))
+    for argv in (argv for unit in units for argv in unit):
+        h.ok(*argv)
+    return keyspace_state(h.engine.keyspace)
+
+
+def test_truncated_tail_is_cut_back(config: KVConfig, clock: ManualClock) -> None:
+    data = b"".join(unit_bytes(u) for u in UNITS)
+    boundaries = [0]
+    for unit in UNITS:
+        boundaries.append(boundaries[-1] + len(unit_bytes(unit)))
+    path = Path(config.dir, config.appendfilename)
+    for cut in range(len(data) + 1):
+        complete = max(i for i, b in enumerate(boundaries) if b <= cut)
+        path.write_bytes(data[:cut])
+        engine = Engine(config, clock=clock)
+        engine.persistence.start()
+        assert keyspace_state(engine.keyspace) == expected_state(
+            UNITS[:complete], clock
+        ), f"cut at {cut}"
+        assert path.stat().st_size == boundaries[complete]
+
+
+def test_appending_after_a_truncated_load(h: Harness, clock: ManualClock) -> None:
+    h.ok("SET", "a", "1")
+    h.engine.before_reply()
+    path = h.engine.persistence.aof_path
+    with path.open("ab") as f:
+        f.write(encode_command("SET", "b", "2")[:-3])
+    fresh = restart(h.engine, clock)
+    Harness(fresh).ok("SET", "c", "3")
+    again = restart(fresh, clock)
+    assert sorted(Harness(again)("KEYS", "*")) == [b"a", b"c"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        encode_command("SET", "a", "1") + b"*3\r\n$3\r\nSET",
+        encode_command("MULTI") + encode_command("SET", "a", "1"),
+    ],
+)
+def test_truncated_tail_can_be_fatal(
+    config: KVConfig, clock: ManualClock, content: bytes
+) -> None:
+    config.aof_load_truncated = False
+    path = Path(config.dir, config.appendfilename)
+    path.write_bytes(content)
+    with pytest.raises(AofError, match="set aof-load-truncated to yes"):
+        Engine(config, clock=clock).persistence.start()
+    assert path.read_bytes() == content

@@ -16,9 +16,12 @@ decides when the data also reaches the disk: after every batch
 (``always``), once a second from a worker thread (``everysec``), or
 when the OS decides (``no``).
 
-Loading replays the file through the engine; a damaged file stops the
-server from starting rather than resurrecting a state that never
-existed.
+Loading replays the file through the engine. A crash can leave a
+partial command at the end; with ``aof-load-truncated`` the file is cut
+back to the last complete command (or to before an unfinished MULTI)
+and loading succeeds, otherwise the server refuses to start. Damage
+anywhere else is always fatal: silently skipping the middle of a log
+would resurrect a state that never existed.
 """
 
 from __future__ import annotations
@@ -150,9 +153,10 @@ class AofWriter:
 @dataclass(slots=True)
 class AofLoadResult:
     commands: int = 0
+    truncated_bytes: int = 0
 
 
-def load_aof(path: Path, engine: Engine) -> AofLoadResult:
+def load_aof(path: Path, engine: Engine, *, allow_truncated: bool) -> AofLoadResult:
     """Replay ``path`` into ``engine``'s keyspace.
 
     Must run before anything is attached to ``engine.propagators``, or
@@ -164,6 +168,7 @@ def load_aof(path: Path, engine: Engine) -> AofLoadResult:
     result = AofLoadResult()
     fed = 0
     good = 0  # offset just past the last complete command
+    multi_at = 0  # offset of an unfinished MULTI
     engine.loading = True
     try:
         with path.open("rb") as f:
@@ -181,13 +186,27 @@ def load_aof(path: Path, engine: Engine) -> AofLoadResult:
                         break
                     if not argv:
                         continue
+                    if argv[0].lower() == b"multi":
+                        multi_at = good
                     good = fed - parser.buffered
                     _replay(engine, session, argv, path, good)
                     result.commands += 1
     finally:
         engine.loading = False
-    if session.multi is not None or good < fed:
-        raise AofError(f"{path} ends with an incomplete command")
+    end = multi_at if session.multi is not None else good
+    if end < fed:
+        if not allow_truncated:
+            raise AofError(
+                f"{path} ends with an incomplete command; set aof-load-truncated "
+                "to yes to load it anyway"
+            )
+        log.warning(
+            "%s: discarding %d bytes of incomplete command at the end",
+            path,
+            fed - end,
+        )
+        os.truncate(path, end)
+        result.truncated_bytes = fed - end
     return result
 
 

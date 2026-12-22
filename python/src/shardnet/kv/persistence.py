@@ -119,7 +119,9 @@ class Persistence:
         Path(cfg.dir).mkdir(parents=True, exist_ok=True)
         if cfg.appendonly and self.aof_path.exists():
             started = time.monotonic()
-            result = load_aof(self.aof_path, self.engine)
+            result = load_aof(
+                self.aof_path, self.engine, allow_truncated=cfg.aof_load_truncated
+            )
             # Replaying is not client activity.
             self.engine.reset_stats()
             self.dirty_at_save = self.engine.keyspace.dirty
