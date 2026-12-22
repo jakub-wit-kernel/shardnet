@@ -241,3 +241,48 @@ async def test_rate_limit_for_a_whole_route() -> None:
         other = await status_of(http, gw.url("/ip"))
     assert statuses == [200, 200, 200, 429]
     assert other == 200
+
+
+SIZED = """
+[[routes]]
+name = "small"
+upstream = "u"
+path_prefix = "/small"
+max_body = "1KiB"
+
+[[routes]]
+name = "unlimited"
+upstream = "u"
+max_body = 0
+"""
+
+
+async def test_declared_oversized_body_is_refused_up_front() -> None:
+    async with gateway(SIZED) as (gw, http):
+        response = await http.post(gw.url("/small"), body=b"x" * 1025)
+        body = await response.json()
+        pool = next(iter(gw.state.pools.values()))
+        assert pool.opened == 0
+        fits = await http.post(gw.url("/small"), body=b"x" * 1024)
+        assert await fits.read() == b"ok 1024"
+    assert response.status == 413
+    assert body["error"]["detail"] == "request body exceeds 1024 bytes"
+
+
+async def test_streamed_oversized_body_is_cut_off() -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        for _ in range(8):
+            yield b"y" * 512
+
+    async with gateway(SIZED) as (gw, http):
+        response = await http.post(gw.url("/small"), body=chunks())
+        await response.read()
+        text = gw.metrics.render()
+    assert response.status == 413
+    assert 'gateway_rejected_total{route="small",reason="body_size"} 1' in text
+
+
+async def test_zero_max_body_means_unlimited() -> None:
+    async with gateway(SIZED) as (gw, http):
+        response = await http.post(gw.url("/big"), body=b"z" * (2 << 20))
+        assert await response.read() == f"ok {2 << 20}".encode()

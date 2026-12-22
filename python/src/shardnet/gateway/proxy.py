@@ -38,8 +38,9 @@ from shardnet.common.log import get_logger
 from shardnet.http.errors import HttpError
 from shardnet.http.flow import ByteStream
 from shardnet.http.headers import Headers
+from shardnet.http.httpd import ServerConfig
 from shardnet.http.message import Request, Response
-from shardnet.http.parser import ResponseHead
+from shardnet.http.parser import Limits, ResponseHead
 from shardnet.http.wire import (
     LAST_CHUNK,
     encode_chunk,
@@ -49,6 +50,7 @@ from shardnet.http.wire import (
 
 from .cidr import CidrSet
 from .clientip import client_address
+from .config import ListenerConfig
 from .endpoint import Endpoint
 from .forwarding import (
     REQUEST_ID_HEADER,
@@ -71,9 +73,38 @@ from .upstream import (
     UpstreamResetError,
 )
 
-__all__ = ["GatewayError", "Proxy", "error_response"]
+__all__ = ["GatewayError", "Proxy", "error_response", "server_config"]
 
 log = get_logger("gateway")
+
+
+PIPELINE_BUFFER = 1024 * 1024
+"""``max_pipelined`` for the gateway's listeners.
+
+The HTTP server pauses reading once more than ``max_pipelined`` bytes
+are buffered before a handler starts, and only resumes on the next
+request head, not when the handler starts streaming the body. Body
+bytes that arrive together with the head (up to one 256 KiB socket
+read) must therefore fit, or a large upload stalls.
+"""
+
+
+def server_config(listener: ListenerConfig) -> ServerConfig:
+    """HTTP server settings for one of the gateway's listeners.
+
+    Bodies are unlimited at the server level: each route enforces its
+    own ``max_body`` while streaming.
+    """
+    return ServerConfig(
+        limits=Limits(max_body=None, max_header_bytes=listener.max_header_bytes),
+        idle_timeout=listener.idle_timeout,
+        header_timeout=listener.header_timeout,
+        body_timeout=listener.body_timeout,
+        write_timeout=listener.write_timeout,
+        max_requests=listener.max_requests,
+        max_pipelined=PIPELINE_BUFFER,
+        server_name=None,
+    )
 
 
 class GatewayError(Exception):
@@ -481,6 +512,11 @@ class Proxy:
                 f"method {request.method} is not allowed on this route",
                 [("Allow", ", ".join(sorted(allowed)))],
             )
+        limit = route.config.max_body
+        declared = request.headers.get("content-length")
+        if limit and declared is not None and int(declared) > limit:
+            self._reject(scope, "body_size")
+            raise GatewayError(413, f"request body exceeds {limit} bytes")
         if route.limiter is not None:
             key = _limit_key(route, request, scope.client_ip)
             wait = route.limiter.check(key, self._clock())
@@ -624,7 +660,7 @@ class Proxy:
             head = await exchange.send(call, headers)
         except BaseException as exc:
             await exchange.abort()
-            raise self._attempt_error(exc, route, ep, reused) from None
+            raise self._attempt_error(exc, call, ep, reused) from None
         if head.status == 101:
             await exchange.abort()
             raise GatewayError(502, f"upstream {name!r} switched protocols unasked")
@@ -644,11 +680,14 @@ class Proxy:
         )
 
     def _attempt_error(
-        self, exc: BaseException, route: Route, ep: Endpoint, reused: bool
+        self, exc: BaseException, call: _Call, ep: Endpoint, reused: bool
     ) -> BaseException:
         """Map an exception from an attempt to what the proxy raises."""
+        route = call.route
         name = route.upstream.name
         if isinstance(exc, _ClientBodyError):
+            if exc.status == 413:
+                self._reject(call.scope, "body_size")
             return GatewayError(exc.status, str(exc))
         if isinstance(exc, TimeoutError):
             failure = Failure.TIMEOUT

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from shardnet.gateway.config import parse_config
 from shardnet.gateway.metrics import GatewayMetrics
-from shardnet.gateway.proxy import Proxy
+from shardnet.gateway.proxy import Proxy, server_config
 from shardnet.gateway.state import GatewayState
 from shardnet.http.agent import ClientConfig, HttpClient
 from shardnet.http.httpd import HttpServer, ServerConfig
@@ -26,13 +26,13 @@ TIMEOUT = 5.0
 async def upstream_server(
     handler: Handler, config: ServerConfig | None = None
 ) -> AsyncIterator[HttpServer]:
-    """A real shardnet.http server on 127.0.0.1 and a free port."""
-    server = HttpServer(
-        handler,
-        "127.0.0.1",
-        0,
-        config=config or ServerConfig(limits=Limits(max_body=None)),
-    )
+    """A real shardnet.http server on 127.0.0.1 and a free port.
+
+    ``max_pipelined`` is raised as in the gateway's own listeners: the
+    server stalls bodies larger than it that arrive with their head.
+    """
+    default = ServerConfig(limits=Limits(max_body=None), max_pipelined=1 << 20)
+    server = HttpServer(handler, "127.0.0.1", 0, config=config or default)
     await server.start()
     try:
         yield server
@@ -135,8 +135,9 @@ async def running_gateway(toml: str) -> AsyncIterator[RunningGateway]:
     state = GatewayState(parse_config(tomllib.loads(toml)))
     metrics = GatewayMetrics()
     proxy = Proxy(lambda: state, metrics=metrics)
-    config = ServerConfig(limits=Limits(max_body=None), server_name=None)
-    server = HttpServer(proxy, "127.0.0.1", 0, config=config)
+    server = HttpServer(
+        proxy, "127.0.0.1", 0, config=server_config(state.config.listeners[0])
+    )
     await server.start()
     try:
         yield RunningGateway(server, state, metrics)
