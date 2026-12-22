@@ -14,6 +14,9 @@ CNAMEs are followed within the zone, so one response carries the whole
 chain when this server can supply it (RFC 1034 section 3.6.2). The rcode
 then describes the last name in the chain (RFC 6604).
 
+Below a zone cut the server is not authoritative: it returns a referral
+(the child's NS records plus glue, without AA) instead of an answer.
+
 Negative answers carry the zone's SOA in the authority section with
 TTL ``min(SOA TTL, SOA MINIMUM)``, which is how resolvers learn how long
 they may cache the negative result (RFC 2308 section 3).
@@ -26,7 +29,7 @@ from collections.abc import Iterable, Mapping
 from .constants import Flag, Rcode, RRType
 from .message import Message, Question, ResourceRecord
 from .name import Name
-from .rdata import CNAME, SOA
+from .rdata import CNAME, NS, SOA
 from .zone import RRset, Zone
 
 __all__ = ["MAX_CNAME_CHAIN", "Authority"]
@@ -91,6 +94,11 @@ class _Lookup:
         qname, qtype = question.name, question.rrtype
         visited: set[Name] = set()
         while True:
+            cut = self.zone.find_cut(qname)
+            # DS lives on the parent side of the cut, so it is answered here.
+            if cut is not None and not (qtype == RRType.DS and cut.name == qname):
+                self.referral(cut)
+                return
             node = self.zone.node(qname)
             if node is None:
                 if self.zone.name_exists(qname):
@@ -150,6 +158,32 @@ class _Lookup:
             return rdata.target if isinstance(rdata, CNAME) else None
         self.negative(Rcode.NOERROR)
         return None
+
+    def referral(self, cut: RRset) -> None:
+        """Point the client at the child zone's servers.
+
+        A referral is not an authoritative answer, so AA is cleared unless
+        a CNAME chain from this zone led here. Glue (addresses of name
+        servers inside this zone) goes in the additional section, because
+        without it a resolver could not reach servers named inside the
+        child zone at all.
+        """
+        if not self.response.answer:
+            self.response.flags &= ~Flag.AA
+        self.response.authority += cut.records()
+        for rdata in cut.rdatas:
+            if isinstance(rdata, NS):
+                self.add_addresses(rdata.target)
+
+    def add_addresses(self, target: Name) -> None:
+        """A and AAAA records this zone holds for ``target``, if any."""
+        if not target.is_subdomain(self.zone.origin):
+            return
+        present = {(rr.name, rr.rrtype) for rr in self.response.additional}
+        for rrtype in (RRType.A, RRType.AAAA):
+            rrset = self.zone.get(target, rrtype)
+            if rrset is not None and (target, rrtype) not in present:
+                self.response.additional += rrset.records()
 
     def negative(self, rcode: int) -> None:
         """NXDOMAIN or NODATA: the SOA tells resolvers how long to cache."""

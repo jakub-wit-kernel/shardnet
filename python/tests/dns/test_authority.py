@@ -279,3 +279,74 @@ def test_wildcard_cname_to_nowhere(wild: Authority) -> None:
     resp = ask(wild, "x.dangle.example.com.")
     assert resp.rcode == Rcode.NXDOMAIN
     assert [rr.name.to_text() for rr in resp.answer] == ["x.dangle.example.com."]
+
+
+DELEG = """\
+$TTL 3600
+@          SOA ns1 hostmaster 1 7200 900 604800 300
+@          NS  ns1
+ns1        A   192.0.2.53
+child      NS  ns1.child
+child      NS  ns2.child
+child      NS  ns.example.net.
+child      DS  \\# 4 01020304
+ns1.child  A   192.0.2.71
+ns1.child  AAAA 2001:db8::71
+ns2.child  A   192.0.2.72
+to-child   CNAME www.child
+"""
+
+
+@pytest.fixture
+def deleg() -> Authority:
+    return Authority([make_zone(DELEG)])
+
+
+def test_referral_for_names_below_a_cut(deleg: Authority) -> None:
+    for name in (
+        "www.child.example.com.",
+        "child.example.com.",
+        "a.b.child.example.com.",
+    ):
+        resp = ask(deleg, name)
+        assert resp.rcode == Rcode.NOERROR
+        assert Flag.AA not in resp.flags, name
+        assert resp.answer == []
+        assert sorted(rr.to_text() for rr in resp.authority) == [
+            "child.example.com.\t3600\tIN\tNS\tns.example.net.",
+            "child.example.com.\t3600\tIN\tNS\tns1.child.example.com.",
+            "child.example.com.\t3600\tIN\tNS\tns2.child.example.com.",
+        ]
+        assert [rr.to_text() for rr in resp.additional] == [
+            "ns1.child.example.com.\t3600\tIN\tA\t192.0.2.71",
+            "ns1.child.example.com.\t3600\tIN\tAAAA\t2001:db8::71",
+            "ns2.child.example.com.\t3600\tIN\tA\t192.0.2.72",
+        ]
+
+
+def test_glue_names_themselves_get_referrals(deleg: Authority) -> None:
+    resp = ask(deleg, "ns1.child.example.com.")
+    assert Flag.AA not in resp.flags
+    assert resp.answer == []
+    assert len(resp.authority) == 3
+
+
+def test_ds_at_the_cut_is_answered_by_the_parent(deleg: Authority) -> None:
+    resp = ask(deleg, "child.example.com.", RRType.DS)
+    assert Flag.AA in resp.flags
+    assert [rr.rrtype for rr in resp.answer] == [RRType.DS]
+    below = ask(deleg, "x.child.example.com.", RRType.DS)
+    assert Flag.AA not in below.flags
+
+
+def test_cname_into_a_delegation_keeps_aa(deleg: Authority) -> None:
+    resp = ask(deleg, "to-child.example.com.")
+    assert Flag.AA in resp.flags
+    assert [rr.rrtype for rr in resp.answer] == [RRType.CNAME]
+    assert {rr.rrtype for rr in resp.authority} == {RRType.NS}
+
+
+def test_apex_ns_is_an_answer_not_a_referral(deleg: Authority) -> None:
+    resp = ask(deleg, "example.com.", RRType.NS)
+    assert Flag.AA in resp.flags
+    assert [rr.rrtype for rr in resp.answer] == [RRType.NS]
