@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import io
 import re
+from collections.abc import AsyncIterator
 
+import pytest
+
+from shardnet.http.errors import HttpError
 from shardnet.http.headers import Headers
 from shardnet.http.message import Handler, Request, Response
-from shardnet.http.middleware import Middleware, chain, request_id, timing
+from shardnet.http.middleware import (
+    Middleware,
+    access_log,
+    chain,
+    request_id,
+    timing,
+)
 from shardnet.http.parser import RequestHead
 
 
@@ -78,3 +89,47 @@ async def test_timing_header() -> None:
     response = await chain(ok, timing())(request)
     assert re.fullmatch(r"app;dur=\d+\.\d\d", response.headers["server-timing"])
     assert request.state["elapsed_ms"] >= 0
+
+
+def access_lines(stream: io.StringIO) -> list[str]:
+    return [line for line in stream.getvalue().splitlines() if '"' in line]
+
+
+async def test_access_log_line(log_stream: io.StringIO) -> None:
+    app = chain(ok, request_id(generate=lambda: "rid1"), access_log())
+    await app(req("GET", "/x?y=1"))
+    (line,) = access_lines(log_stream)
+    expected = r'1\.2\.3\.4 "GET /x\?y=1 HTTP/1\.1" 200 2 \d+\.\d\dms rid=rid1$'
+    assert re.search(expected, line)
+
+
+async def test_access_log_counts_streamed_bodies(log_stream: io.StringIO) -> None:
+    async def streaming(request: Request) -> Response:
+        async def gen() -> AsyncIterator[bytes]:
+            yield b"abc"
+            yield b"defg"
+
+        return Response.streaming(gen())
+
+    response = await chain(streaming, access_log())(req())
+    assert access_lines(log_stream) == []
+    assert response.stream is not None
+    assert b"".join([c async for c in response.stream]) == b"abcdefg"
+    (line,) = access_lines(log_stream)
+    assert '" 200 7 ' in line
+
+
+async def test_access_log_records_errors(log_stream: io.StringIO) -> None:
+    async def missing(request: Request) -> Response:
+        raise HttpError(404)
+
+    async def broken(request: Request) -> Response:
+        raise RuntimeError("x")
+
+    with pytest.raises(HttpError):
+        await chain(missing, access_log())(req())
+    with pytest.raises(RuntimeError):
+        await chain(broken, access_log())(req())
+    lines = access_lines(log_stream)
+    assert '" 404 - ' in lines[0]
+    assert '" 500 - ' in lines[1]
