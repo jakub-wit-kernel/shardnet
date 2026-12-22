@@ -199,7 +199,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
         print("shardnet bench: no runs in common to compare", file=sys.stderr)
         return EXIT_USAGE
     _write(args.output, render_comparison(cmp, args.format))
-    return EXIT_FAILED if cmp.regressed else EXIT_OK
+    if cmp.missing and not args.allow_missing:
+        print(
+            f"shardnet bench: {len(cmp.missing)} baseline run(s) missing from "
+            f"{args.new} (use --allow-missing to accept)",
+            file=sys.stderr,
+        )
+    return EXIT_FAILED if cmp.failed(allow_missing=args.allow_missing) else EXIT_OK
 
 
 def _overrides(items: Sequence[str]) -> dict[str, str]:
@@ -307,6 +313,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="METRIC=AMOUNT",
         help="ignore smaller absolute changes, e.g. p99=20us (repeatable)",
+    )
+    cmp.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="do not fail when baseline runs are missing from the new result",
     )
     cmp.add_argument("--format", choices=("text", "markdown"), default="text")
     cmp.add_argument("--output", type=Path, help="write the table here")

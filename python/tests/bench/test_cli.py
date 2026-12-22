@@ -254,3 +254,16 @@ def test_matrix_missing_file(
 ) -> None:
     assert main(["matrix", str(tmp_path / "none.toml")]) == 2
     assert "not found" in capsys.readouterr().err
+
+
+def test_compare_fails_when_a_baseline_run_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base, new = tmp_path / "base.json", tmp_path / "new.json"
+    base.write_text(
+        json.dumps({"runs": [run(name="a").to_dict(), run(name="b").to_dict()]})
+    )
+    new.write_text(json.dumps({"runs": [run(name="a").to_dict()]}))
+    assert main(["compare", str(base), str(new)]) == 1
+    assert "missing from" in capsys.readouterr().err
+    assert main(["compare", str(base), str(new), "--allow-missing"]) == 0

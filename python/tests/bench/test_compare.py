@@ -256,3 +256,14 @@ def test_markdown_table() -> None:
 def test_unknown_comparison_format() -> None:
     with pytest.raises(ValueError, match="unknown format"):
         render_comparison(compare_runs([run()], [run()]), "html")
+
+
+def test_missing_baseline_runs_fail_unless_allowed() -> None:
+    cmp = compare_runs([run(name="a"), run(name="b")], [run(name="a"), run(name="c")])
+    assert not cmp.regressed
+    assert cmp.failed()
+    assert not cmp.failed(allow_missing=True)
+    extra_only = compare_runs(
+        [run(name="a"), run(name="b")], [run(name="a"), run(name="b"), run(name="c")]
+    )
+    assert not extra_only.failed()

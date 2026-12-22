@@ -234,7 +234,8 @@ tail of the server's output.
 
 ```
 shardnet bench compare base.json new.json [--threshold METRIC=LIMIT ...]
-                       [--min-delta METRIC=AMOUNT ...] [--format text|markdown]
+                       [--min-delta METRIC=AMOUNT ...] [--allow-missing]
+                       [--format text|markdown] [--output FILE]
 ```
 
 Both files may be single runs (`run --format json`) or matrix reports;
@@ -255,7 +256,9 @@ delta before it counts: 5 µs for latencies by default, and
 Smaller changes are reported as `noise`.
 
 Exit status: 0 without regressions, 1 with at least one, 2 when an input
-cannot be read, a threshold is malformed, or the files share no runs.
+cannot be read, a threshold is malformed, or the files share no runs. A
+run in the baseline that is missing from the new result (a matrix row
+that failed, say) also exits 1, unless `--allow-missing` is given.
 
 ## Known limitations
 

@@ -16,6 +16,9 @@ change counts either way.
 
 Runs are matched by label (the run name, or the workload description),
 so a matrix report can be compared run by run against a baseline report.
+A baseline run missing from the new report fails the comparison unless
+explicitly allowed, since a row that crashed must not pass as "no
+regression".
 """
 
 from __future__ import annotations
@@ -183,6 +186,14 @@ class Comparison:
     @property
     def regressed(self) -> bool:
         return bool(self.regressions)
+
+    def failed(self, *, allow_missing: bool = False) -> bool:
+        """Regressed, or (unless allowed) a baseline run is missing.
+
+        A matrix row that failed to run is absent from the new report;
+        without this check it would drop out of the comparison silently.
+        """
+        return self.regressed or (bool(self.missing) and not allow_missing)
 
 
 def _status(
