@@ -360,10 +360,16 @@ async def test_the_port_is_never_refused_while_recycling() -> None:
         answered = 0
         done = asyncio.ensure_future(proc.next_line())
         while not done.done():
-            # connect() itself fails only if no process is listening. A
-            # connection still queued at an old process when it stops
-            # listening is reset afterwards, which the kernel allows.
-            reader, writer = await connect(port)
+            # Refusal (ECONNREFUSED) would mean no process was listening,
+            # which recycling must never allow. A connection still queued at
+            # an old process when it stops listening is reset instead, which
+            # the kernel allows. Under load the reset can arrive before
+            # asyncio has read the connect result, so connect() itself may
+            # report it.
+            try:
+                reader, writer = await connect(port)
+            except ConnectionResetError:
+                continue
             try:
                 writer.write(b"x")
                 if await asyncio.wait_for(reader.read(1), 5) == b"x":
