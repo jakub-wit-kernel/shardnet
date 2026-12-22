@@ -41,6 +41,7 @@ _TOKEN = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _FIELD_VALUE = re.compile(rb"[\t\x20-\x7e\x80-\xff]*")
 _TARGET = re.compile(rb"[\x21-\x7e]+")
 _VERSION = re.compile(rb"HTTP/([0-9])\.([0-9])")
+_CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +57,7 @@ class Limits:
     max_header_bytes: int = 64 * 1024
     max_headers: int = 100
     max_body: int | None = 1024 * 1024
+    max_chunk_line: int = 1024
 
 
 @dataclass(slots=True)
@@ -68,6 +70,7 @@ class RequestHead:
     headers: Headers
     keep_alive: bool = True
     content_length: int | None = None
+    chunked: bool = False
 
 
 @dataclass(slots=True)
@@ -100,6 +103,10 @@ class _State(enum.Enum):
     START = enum.auto()
     HEADERS = enum.auto()
     BODY = enum.auto()
+    CHUNK_SIZE = enum.auto()
+    CHUNK_DATA = enum.auto()
+    CHUNK_END = enum.auto()
+    TRAILERS = enum.auto()
     DONE = enum.auto()
 
 
@@ -115,6 +122,7 @@ class RequestParser:
         self._target = ""
         self._version = (1, 1)
         self._headers = Headers()
+        self._trailers = Headers()
         self._head_bytes = 0
         self._remaining = 0
 
@@ -136,9 +144,37 @@ class RequestParser:
                 if line is None:
                     return Pending.NEED_DATA
                 if line:
-                    self._header_line(line)
+                    self._header_line(line, self._headers)
                     continue
                 return self._finish_head()
+            elif state is _State.CHUNK_SIZE:
+                line = self._line(self.limits.max_chunk_line)
+                if line is None:
+                    return Pending.NEED_DATA
+                self._chunk_size_line(line)
+            elif state is _State.CHUNK_DATA:
+                if not self._buf:
+                    return Pending.NEED_DATA
+                data = self._take(self._remaining)
+                if self._remaining == 0:
+                    self._state = _State.CHUNK_END
+                return Data(data)
+            elif state is _State.CHUNK_END:
+                if len(self._buf) < 2:
+                    return Pending.NEED_DATA
+                if self._buf[:2] != b"\r\n":
+                    raise ParseError("chunk data not followed by CRLF")
+                del self._buf[:2]
+                self._state = _State.CHUNK_SIZE
+            elif state is _State.TRAILERS:
+                line = self._line(self.limits.max_header_line)
+                if line is None:
+                    return Pending.NEED_DATA
+                if line:
+                    self._header_line(line, self._trailers)
+                    continue
+                self._state = _State.DONE
+                return EndOfMessage(self._trailers)
             elif state is _State.BODY:
                 if self._remaining == 0:
                     self._state = _State.DONE
@@ -155,6 +191,7 @@ class RequestParser:
             raise RuntimeError("the current message is not complete")
         self._state = _State.START
         self._headers = Headers()
+        self._trailers = Headers()
         self._head_bytes = 0
 
     def _line(self, limit: int) -> bytes | None:
@@ -195,7 +232,7 @@ class RequestParser:
         self._version = _parse_version(version)
         self._state = _State.HEADERS
 
-    def _header_line(self, line: bytes) -> None:
+    def _header_line(self, line: bytes, into: Headers) -> None:
         if line[0] in b" \t":
             raise ParseError("obsolete line folding")
         name, colon, value = line.partition(b":")
@@ -204,7 +241,7 @@ class RequestParser:
         value = value.strip(b" \t")
         if not _FIELD_VALUE.fullmatch(value):
             raise ParseError("invalid character in header field value")
-        self._headers.add(name.decode("ascii"), value.decode("latin-1"))
+        into.add(name.decode("ascii"), value.decode("latin-1"))
 
     def _finish_head(self) -> RequestHead:
         headers = self._headers
@@ -213,10 +250,24 @@ class RequestParser:
             hosts = headers.getall("host")
             if len(hosts) != 1:
                 raise ParseError("an HTTP/1.1 request needs exactly one Host")
+        if "transfer-encoding" in headers:
+            head.chunked = headers.get_list("transfer-encoding") == ["chunked"]
+            if not head.chunked:
+                raise ParseError("unsupported Transfer-Encoding")
+            self._state = _State.CHUNK_SIZE
+            return head
         head.content_length = _content_length(headers)
         self._remaining = head.content_length or 0
         self._state = _State.BODY
         return head
+
+    def _chunk_size_line(self, line: bytes) -> None:
+        size, _, extension = line.partition(b";")
+        size = size.rstrip(b" \t")
+        if not _CHUNK_SIZE.fullmatch(size) or not _FIELD_VALUE.fullmatch(extension):
+            raise ParseError("invalid chunk size line")
+        self._remaining = int(size, 16)
+        self._state = _State.CHUNK_DATA if self._remaining else _State.TRAILERS
 
 
 def _parse_version(raw: bytes) -> tuple[int, int]:
