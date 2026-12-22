@@ -118,3 +118,58 @@ def test_take_buffered_after_upgrade() -> None:
     drain(parser)
     assert parser.take_buffered() == b"\x81\x80frame"
     assert parser.buffered == 0
+
+
+def test_expect_100_continue() -> None:
+    raw = b"PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\n\r\n"
+    assert first_head(raw).expect_continue
+
+
+def test_expect_is_ignored_on_http10() -> None:
+    raw = b"PUT / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+    assert not first_head(raw).expect_continue
+
+
+def test_unknown_expectation_is_417() -> None:
+    parser = RequestParser()
+    parser.feed(b"PUT / HTTP/1.1\r\nHost: x\r\nExpect: tea\r\n\r\n")
+    with pytest.raises(ParseError) as info:
+        parser.next_event()
+    assert info.value.status == 417
+
+
+def test_upgrade_needs_the_connection_token() -> None:
+    base = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: WebSocket, h2c\r\n"
+    assert first_head(base + b"Connection: keep-alive, Upgrade\r\n\r\n").upgrade == (
+        "websocket"
+    )
+    assert first_head(base + b"\r\n").upgrade is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"OPTIONS * HTTP/1.1",
+        b"CONNECT example.com:443 HTTP/1.1",
+        b"GET http://example.com/x?y HTTP/1.1",
+        b"GET /a/b;c?d=e HTTP/1.1",
+    ],
+)
+def test_request_target_forms(line: bytes) -> None:
+    first_head(line + b"\r\nHost: x\r\n\r\n")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"GET * HTTP/1.1",
+        b"CONNECT /path HTTP/1.1",
+        b"CONNECT example.com HTTP/1.1",
+        b"GET example.com/x HTTP/1.1",
+        b"GET ?q HTTP/1.1",
+    ],
+)
+def test_bad_request_target_forms(line: bytes) -> None:
+    with pytest.raises(ParseError) as info:
+        first_head(line + b"\r\nHost: x\r\n\r\n")
+    assert info.value.status == 400

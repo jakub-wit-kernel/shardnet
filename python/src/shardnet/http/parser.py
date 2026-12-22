@@ -50,6 +50,8 @@ _FIELD_VALUE = re.compile(rb"[\t\x20-\x7e\x80-\xff]*")
 _TARGET = re.compile(rb"[\x21-\x7e]+")
 _VERSION = re.compile(rb"HTTP/([0-9])\.([0-9])")
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
+_ABSOLUTE = re.compile(rb"[A-Za-z][A-Za-z0-9+.\-]*://.*")
+_AUTHORITY = re.compile(rb"[^/?#@]+:[0-9]{1,5}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +81,10 @@ class RequestHead:
     keep_alive: bool = True
     content_length: int | None = None
     chunked: bool = False
+    expect_continue: bool = False
+    """The client waits for ``100 Continue`` before sending the body."""
+    upgrade: str | None = None
+    """Lower-cased ``Upgrade`` protocol when ``Connection: upgrade`` is set."""
 
 
 @dataclass(slots=True)
@@ -290,6 +296,7 @@ class RequestParser:
             raise ParseError("invalid method")
         if not _TARGET.fullmatch(target):
             raise ParseError("invalid request target")
+        _check_target_form(method, target)
         self._method = method.decode("ascii")
         self._target = target.decode("ascii")
         self._version = _parse_version(version)
@@ -316,6 +323,14 @@ class RequestParser:
             if len(hosts) != 1:
                 raise ParseError("an HTTP/1.1 request needs exactly one Host")
         head.keep_alive = self.keep_alive = _keep_alive(head.version, headers)
+        if head.version >= (1, 1) and "expect" in headers:
+            expectations = headers.get_list("expect")
+            if expectations != ["100-continue"]:
+                raise ParseError("unsupported expectation", status=417)
+            head.expect_continue = True
+        protocols = headers.get_list("upgrade")
+        if protocols and headers.has_token("connection", "upgrade"):
+            head.upgrade = protocols[0]
         if "transfer-encoding" in headers:
             if head.version < (1, 1):
                 raise ParseError("Transfer-Encoding in an HTTP/1.0 request")
@@ -346,6 +361,18 @@ class RequestParser:
         self._body_bytes += self._remaining
         self._check_body_size(self._body_bytes)
         self._state = _State.CHUNK_DATA if self._remaining else _State.TRAILERS
+
+
+def _check_target_form(method: bytes, target: bytes) -> None:
+    """RFC 9112 3.2: which request-target form each method may use."""
+    if method == b"CONNECT":
+        if not _AUTHORITY.fullmatch(target):
+            raise ParseError("CONNECT needs an authority-form target")
+    elif target == b"*":
+        if method != b"OPTIONS":
+            raise ParseError("asterisk-form target is only for OPTIONS")
+    elif not target.startswith(b"/") and not _ABSOLUTE.fullmatch(target):
+        raise ParseError("invalid request target form")
 
 
 def _keep_alive(version: tuple[int, int], headers: Headers) -> bool:
