@@ -256,3 +256,29 @@ async def test_groups_list_and_describe_with_lag(server: Server) -> None:
     assert (code, out.strip()) == (0, "deleted group workers")
     code, out, _ = await run("groups", "list", *b)
     assert out.splitlines()[1:] == []
+
+
+async def test_produce_and_print_headers(server: Server) -> None:
+    b = ["--bootstrap", server.bootstrap]
+    await run("topics", "create", "tagged", *b)
+    code, _, _ = await run(
+        "produce",
+        "tagged",
+        "--header",
+        "source=cli",
+        "--header",
+        "trace=",
+        *b,
+        stdin=b"one\ntwo\n",
+    )
+    assert code == 0
+    code, out, _ = await run(
+        "consume", "tagged", "--from-beginning", "--max", "2", "--print-headers", *b
+    )
+    assert code == 0
+    assert out.splitlines() == ["source=cli,trace=\tone", "source=cli,trace=\ttwo"]
+
+
+def test_format_headers() -> None:
+    assert cli._format_headers([("a", b"1"), ("flag", None)]) == b"a=1,flag"
+    assert cli._format_headers([]) == b""

@@ -8,7 +8,9 @@ Commands::
     shardnet mq topics list
     shardnet mq topics delete NAME
     shardnet mq produce TOPIC [--parse-key] [--separator SEP] [--acks A]
+                              [--header KEY=VALUE ...]
     shardnet mq consume TOPIC [--group G] [--from-beginning] [--max N]
+                              [--print-key] [--print-headers]
     shardnet mq groups list
     shardnet mq groups describe GROUP
     shardnet mq groups delete GROUP
@@ -21,7 +23,8 @@ environment variables, and flags. Once listening it prints
 drains in-flight requests before exiting.
 
 ``produce`` sends one record per stdin line (with ``--parse-key``, the
-text before the first separator is the key). ``consume`` prints one
+text before the first separator is the key, and ``--header`` adds the
+same header to every record). ``consume`` prints one
 record per line until ``--max`` records, ``--timeout`` seconds without
 a record, or a signal; with ``--group`` it consumes as a group member
 and commits its position on exit. ``groups describe`` shows, per
@@ -36,7 +39,7 @@ import asyncio
 import contextlib
 import os
 import sys
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +56,7 @@ from .config import DEFAULT_PORT, BrokerConfig
 from .consumer import Consumer, OffsetReset
 from .errors import MQError
 from .producer import Producer, RecordMetadata
+from .records import Header
 
 __all__ = ["main"]
 
@@ -125,6 +129,14 @@ def build_parser() -> argparse.ArgumentParser:
     produce.add_argument(
         "--acks", choices=["0", "1", "all"], default="1", help="acknowledgement level"
     )
+    produce.add_argument(
+        "--header",
+        type=_key_value,
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="header added to every record (repeatable)",
+    )
     produce.add_argument("--linger-ms", type=int, default=5)
     produce.set_defaults(func=_cmd_produce)
 
@@ -141,6 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, help="exit after this many seconds without a record"
     )
     consume.add_argument("--print-key", action="store_true", help="print KEY<sep>VALUE")
+    consume.add_argument(
+        "--print-headers",
+        action="store_true",
+        help="prefix each line with its headers as K=V,K=V and a tab",
+    )
     consume.add_argument("--separator", default="=", help="key separator (default =)")
     consume.set_defaults(func=_cmd_consume)
 
@@ -279,6 +296,7 @@ async def _produce(args: argparse.Namespace) -> int:
     stdin = sys.stdin.buffer
     separator = args.separator.encode()
     acks = m.ACKS_ALL if args.acks == "all" else int(args.acks)
+    headers = tuple((k, v.encode()) for k, v in args.header)
     tally = _Tally()
     async with Producer(
         _bootstrap(args), acks=acks, linger_ms=args.linger_ms
@@ -296,7 +314,7 @@ async def _produce(args: argparse.Namespace) -> int:
                 if sep:
                     key, value = head, tail
             future = await producer.send(
-                args.topic, value, key=key, partition=args.partition
+                args.topic, value, key=key, headers=headers, partition=args.partition
             )
             future.add_done_callback(tally)
         await producer.flush()
@@ -332,6 +350,8 @@ async def _consume(args: argparse.Namespace) -> int:
             limit = 500 if remaining is None else min(500, remaining)
             records = await consumer.poll(timeout_ms=200, max_records=limit)
             for record in records:
+                if args.print_headers:
+                    out.write(_format_headers(record.headers) + b"\t")
                 if args.print_key:
                     out.write((record.key or b"") + separator)
                 out.write((record.value or b"") + b"\n")
@@ -343,6 +363,13 @@ async def _consume(args: argparse.Namespace) -> int:
             elif args.timeout is not None and loop.time() - last_record >= args.timeout:
                 break
     return 0
+
+
+def _format_headers(headers: Iterable[Header]) -> bytes:
+    """``K=V,K=V``; a header without a value prints as its bare key."""
+    return b",".join(
+        k.encode() if v is None else k.encode() + b"=" + v for k, v in headers
+    )
 
 
 # -- groups ------------------------------------------------------------------
