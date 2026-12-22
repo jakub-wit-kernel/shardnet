@@ -24,6 +24,8 @@ import stat
 from pathlib import Path
 from typing import BinaryIO
 
+from .conditional import etag_for_stat, evaluate
+from .dates import format_http_date
 from .errors import HttpError
 from .message import Request, Response
 
@@ -110,6 +112,22 @@ class StaticFiles:
         raise HttpError(404)
 
     def _file(self, request: Request, path: Path, info: os.stat_result) -> Response:
+        validators = [
+            ("ETag", etag_for_stat(info)),
+            ("Last-Modified", format_http_date(info.st_mtime)),
+        ]
+        if self.cache_control:
+            validators.append(("Cache-Control", self.cache_control))
+        decided = evaluate(
+            request.method,
+            request.headers,
+            etag=validators[0][1],
+            last_modified=info.st_mtime,
+        )
+        if decided == 304:
+            return Response(b"", status=304, headers=validators)
+        if decided is not None:
+            raise HttpError(decided)
         try:
             handle = path.open("rb")
         except PermissionError:
@@ -119,11 +137,10 @@ class StaticFiles:
         response = Response.streaming(
             FileStream(handle, 0, info.st_size, self.chunk_size),
             content_type=guess_type(path.name),
+            headers=validators,
         )
         response.headers.set("Content-Length", str(info.st_size))
         response.headers.set("X-Content-Type-Options", "nosniff")
-        if self.cache_control:
-            response.headers.set("Cache-Control", self.cache_control)
         return response
 
 
