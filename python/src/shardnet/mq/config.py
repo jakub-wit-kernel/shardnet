@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Typed settings for topics and the broker.
+
+:class:`TopicConfig` holds the per-topic storage settings. The broker's
+``[topic_defaults]`` table provides the defaults, and a topic can
+override any of them at creation time with ``key=value`` strings, which
+go through the same :func:`shardnet.common.config.build` conversion as
+the config file, so ``"64MiB"`` or ``"7d"`` work everywhere.
+"""
+
+from __future__ import annotations
+
+import enum
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from shardnet.common.config import build, duration_field, merge, size_field, to_dict
+
+__all__ = ["FsyncPolicy", "TopicConfig"]
+
+_DAY = 86400.0
+
+
+class FsyncPolicy(enum.Enum):
+    """When appended data is forced to stable storage."""
+
+    ALWAYS = "always"
+    INTERVAL = "interval"
+    NEVER = "never"
+
+
+@dataclass(frozen=True)
+class TopicConfig:
+    """Storage settings of one topic (all partitions share them)."""
+
+    segment_bytes: int = size_field(64 * 1024 * 1024)
+    segment_age: float | None = duration_field(7 * _DAY)
+    retention_bytes: int | None = size_field(None)  # type: ignore[arg-type]
+    retention_age: float | None = duration_field(7 * _DAY)
+    index_interval_bytes: int = size_field(4096)
+    max_batch_bytes: int = size_field(1024 * 1024)
+    fsync: FsyncPolicy = FsyncPolicy.INTERVAL
+    fsync_interval: float = duration_field(1.0)
+
+    def __post_init__(self) -> None:
+        if self.segment_bytes < 1024:
+            raise ValueError("segment_bytes must be at least 1KiB")
+        if self.max_batch_bytes > self.segment_bytes:
+            raise ValueError("max_batch_bytes must not exceed segment_bytes")
+        if self.max_batch_bytes < 64:
+            raise ValueError("max_batch_bytes must be at least 64 bytes")
+        if self.index_interval_bytes <= 0:
+            raise ValueError("index_interval_bytes must be positive")
+        if self.segment_age is not None and self.segment_age <= 0:
+            raise ValueError("segment_age must be positive")
+        if self.retention_age is not None and self.retention_age <= 0:
+            raise ValueError("retention_age must be positive")
+        if self.fsync_interval <= 0:
+            raise ValueError("fsync_interval must be positive")
+
+    @property
+    def segment_ms(self) -> int | None:
+        return None if self.segment_age is None else int(self.segment_age * 1000)
+
+    @property
+    def retention_ms(self) -> int | None:
+        return None if self.retention_age is None else int(self.retention_age * 1000)
+
+    @property
+    def fsync_interval_ms(self) -> int:
+        return int(self.fsync_interval * 1000)
+
+    def with_overrides(self, overrides: Mapping[str, object]) -> TopicConfig:
+        """A copy with ``overrides`` applied (raises ``ConfigError`` if invalid)."""
+        return build(TopicConfig, merge(to_dict(self), dict(overrides)))
+
+    def to_strings(self) -> dict[str, str]:
+        """Settings as the strings the wire protocol carries."""
+        return {k: "none" if v is None else str(v) for k, v in to_dict(self).items()}
