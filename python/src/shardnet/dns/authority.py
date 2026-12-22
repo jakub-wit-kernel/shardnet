@@ -68,6 +68,10 @@ class Authority:
                 return zone
         return None
 
+    async def resolve(self, query: Message) -> Message:
+        """:class:`~.server.QueryHandler` entry point."""
+        return self.answer(query)
+
     def answer(self, query: Message) -> Message:
         """The response to a well-formed single-question query.
 

@@ -154,3 +154,13 @@ class _UdpSide(asyncio.DatagramProtocol):
             if self.transport is not None and not self.transport.is_closing():
                 with contextlib.suppress(OSError):
                     self.transport.sendto(data, rx.addr)
+
+
+async def eventually(predicate: Callable[[], bool], time_limit: float = 5.0) -> None:
+    """Poll ``predicate`` until it holds, failing after ``time_limit``."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + time_limit
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.005)
