@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import random
+from typing import Any
 
 import pytest
 
+from shardnet.kv.config import KVConfig
 from shardnet.kv.db import Keyspace
+from shardnet.kv.engine import Engine
+from shardnet.kv.resp import ReplyError
+from shardnet.kv.session import Session
 
 
 class ManualClock:
@@ -31,3 +36,48 @@ def clock() -> ManualClock:
 @pytest.fixture
 def keyspace(clock: ManualClock) -> Keyspace:
     return Keyspace(clock=clock, rng=random.Random(1))
+
+
+class Harness:
+    """An engine plus one session, driven without sockets."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.pushed: list[Any] = []
+        self.session = self.new_session()
+
+    def new_session(self) -> Session:
+        return self.engine.open_session(deliver=self.pushed.append)
+
+    def __call__(self, *args: Any, session: Session | None = None) -> Any:
+        argv = [a if isinstance(a, bytes) else str(a).encode() for a in args]
+        return self.engine.execute(session or self.session, argv)
+
+    def ok(self, *args: Any) -> Any:
+        """Run a command that must not fail and return its reply."""
+        reply = self(*args)
+        if isinstance(reply, ReplyError):
+            raise AssertionError(f"{args!r} failed: {reply.message}")
+        return reply
+
+    def err(self, *args: Any) -> str:
+        """Run a command that must fail and return the error message."""
+        reply = self(*args)
+        if not isinstance(reply, ReplyError):
+            raise AssertionError(f"{args!r} succeeded with {reply!r}")
+        return reply.message
+
+
+@pytest.fixture
+def config() -> KVConfig:
+    return KVConfig()
+
+
+@pytest.fixture
+def engine(config: KVConfig, clock: ManualClock) -> Engine:
+    return Engine(config, clock=clock, rng=random.Random(1))
+
+
+@pytest.fixture
+def h(engine: Engine) -> Harness:
+    return Harness(engine)

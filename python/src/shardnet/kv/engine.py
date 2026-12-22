@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The command engine: dispatch, cross-cutting rules and side effects.
+
+:meth:`Engine.execute` takes one parsed command for one session and
+returns its reply. Everything that is not specific to one command lives
+here, in the order Redis applies it: lookup and arity, authentication,
+the RESP2 subscribed-state subset, MULTI queueing, then the call itself.
+
+A call runs with the keyspace clock frozen, so one command sees one
+instant. Afterwards the memory estimate of touched keys is settled and,
+if the command changed anything, it is handed to the propagators (the
+append-only file) either verbatim or in the deterministic form the
+handler asked for: ``SET k v EX 10`` is logged with an absolute expiry
+so replaying the log later gives the same result.
+
+The engine knows nothing about sockets; the network layer feeds it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import commands as _commands  # noqa: F401  (registers every command)
+from .config import KVConfig
+from .db import Clock, Database, Keyspace, KeyspaceEvents
+from .errors import arity_error
+from .registry import COMMANDS, CommandSpec
+from .resp import ReplyError
+from .session import Session
+
+__all__ = ["CommandStats", "Engine"]
+
+Propagator = Callable[[int, list[list[bytes]]], None]
+
+
+@dataclass(slots=True)
+class CommandStats:
+    calls: int = 0
+    failed: int = 0
+
+
+@dataclass(slots=True)
+class EngineStats:
+    connections_received: int = 0
+    connections_rejected: int = 0
+    commands_processed: int = 0
+    errors: int = 0
+    per_command: dict[str, CommandStats] = field(default_factory=dict)
+
+
+def _unknown_command(argv: list[bytes]) -> ReplyError:
+    args = ""
+    for arg in argv[1:]:
+        if len(args) >= 128:
+            break
+        text = arg.decode("utf-8", "replace")[: 128 - len(args)]
+        args += f"'{text}' "
+    name = argv[0].decode("utf-8", "replace")[:128]
+    return ReplyError(f"ERR unknown command '{name}', with args beginning with: {args}")
+
+
+class Engine(KeyspaceEvents):
+    """Executes commands against the keyspace on behalf of sessions."""
+
+    def __init__(
+        self,
+        config: KVConfig | None = None,
+        *,
+        clock: Clock | None = None,
+        rng: Any = None,
+    ) -> None:
+        self.config = config if config is not None else KVConfig()
+        self.keyspace = Keyspace(
+            self.config.databases, clock=clock, rng=rng, events=self
+        )
+        self.sessions: dict[int, Session] = {}
+        self._next_id = 1
+        self.started_ms = self.keyspace.clock.now_ms()
+        self.stats = EngineStats()
+        self.propagators: list[Propagator] = []
+        self._propagate_as: list[list[bytes]] | None = None
+
+    # -- sessions ---------------------------------------------------------
+
+    def open_session(self, **kwargs: Any) -> Session:
+        """Create and register a session; see :class:`Session` for kwargs."""
+        session = Session(self, self._next_id, **kwargs)
+        self._next_id += 1
+        if not self.config.requirepass:
+            session.authenticated = True
+        self.sessions[session.id] = session
+        self.stats.connections_received += 1
+        return session
+
+    def close_session(self, session: Session) -> None:
+        """Forget a session whose connection is gone."""
+        session.closing = True
+        self.sessions.pop(session.id, None)
+
+    # -- execution --------------------------------------------------------
+
+    def lookup(self, argv: list[bytes]) -> CommandSpec | None:
+        return COMMANDS.get(argv[0].lower())
+
+    def execute(self, session: Session, argv: list[bytes]) -> Any:
+        """Run one command for ``session`` and return its reply."""
+        session.last_active_ms = self.keyspace.clock.now_ms()
+        spec = self.lookup(argv)
+        if spec is None:
+            return self._reject(session, _unknown_command(argv))
+        session.last_command = spec.name
+        if not spec.arity_ok(len(argv)):
+            return self._reject(session, arity_error(spec.name))
+        if not session.authenticated and "noauth" not in spec.flags:
+            return self._reject(session, ReplyError("NOAUTH Authentication required."))
+        if session.in_pubsub_mode and "pubsub" not in spec.flags:
+            return self._reject(
+                session,
+                ReplyError(
+                    f"ERR Can't execute '{spec.name}': only (P|S)SUBSCRIBE / "
+                    "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this "
+                    "context"
+                ),
+            )
+        return self.call(session, spec, argv)
+
+    def _reject(self, session: Session, error: ReplyError) -> ReplyError:
+        self.stats.errors += 1
+        return error
+
+    def call(self, session: Session, spec: CommandSpec, argv: list[bytes]) -> Any:
+        """Invoke a handler with time frozen, then settle and propagate."""
+        ks = self.keyspace
+        stats = self.stats.per_command.setdefault(spec.name, CommandStats())
+        stats.calls += 1
+        self.stats.commands_processed += 1
+        dirty = ks.dirty
+        db_index = session.db_index
+        self._propagate_as = None
+        ks.freeze_time()
+        try:
+            reply = spec.handler(session, argv)
+        except ReplyError as e:
+            reply = e
+        finally:
+            ks.unfreeze_time()
+            ks.settle()
+        if isinstance(reply, ReplyError):
+            stats.failed += 1
+            self.stats.errors += 1
+        logged = self._take_override()
+        if logged is None:
+            logged = [argv] if ks.dirty != dirty else []
+        if logged:
+            self.propagate(db_index, logged)
+        return reply
+
+    def _take_override(self) -> list[list[bytes]] | None:
+        override, self._propagate_as = self._propagate_as, None
+        return override
+
+    def propagate_as(self, *commands: list[bytes]) -> None:
+        """Log the running command as ``commands`` instead of verbatim.
+
+        Handlers call this when the original arguments would not replay
+        to the same state: relative TTLs, random choices, blocking pops.
+        With no arguments nothing is logged.
+        """
+        self._propagate_as = list(commands)
+
+    def propagate(self, db_index: int, commands: list[list[bytes]]) -> None:
+        for sink in self.propagators:
+            sink(db_index, commands)
+
+    # -- keyspace events ----------------------------------------------------
+
+    def expired(self, db: Database, key: bytes) -> None:
+        self.propagate(db.index, [[b"DEL", key]])
