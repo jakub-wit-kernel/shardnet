@@ -31,7 +31,21 @@ from .resp import (
     VerbatimString,
 )
 
-__all__ = ["NEED_MORE", "RespParser", "split_args"]
+__all__ = [
+    "DEFAULT_MAX_BULK_LEN",
+    "DEFAULT_MAX_DEPTH",
+    "DEFAULT_MAX_INLINE_LEN",
+    "DEFAULT_MAX_MULTIBULK_LEN",
+    "NEED_MORE",
+    "RespParser",
+    "split_args",
+]
+
+DEFAULT_MAX_BULK_LEN: Final = 512 * 1024 * 1024
+DEFAULT_MAX_MULTIBULK_LEN: Final = 4 * 1024 * 1024
+DEFAULT_MAX_DEPTH: Final = 32
+DEFAULT_MAX_INLINE_LEN: Final = 64 * 1024
+DEFAULT_MAX_LINE_LEN: Final = 1024 * 1024
 
 
 class _Sentinel:
@@ -100,13 +114,34 @@ class RespParser:
     value is a command, either an array of bulk strings or an inline
     command line (``SET k v``, as typed into telnet), and each command is
     returned as ``list[bytes]``. Empty commands are skipped.
+
+    Everything a peer controls is bounded: bulk payload length, the
+    element count of one aggregate, nesting depth, and the length of a
+    header or inline line. The limits are public attributes so a server
+    can tighten them for connections that have not authenticated yet.
     """
 
     def __init__(
-        self, *, requests: bool = False, keep_attributes: bool = False
+        self,
+        *,
+        requests: bool = False,
+        keep_attributes: bool = False,
+        max_bulk_len: int = DEFAULT_MAX_BULK_LEN,
+        max_multibulk_len: int = DEFAULT_MAX_MULTIBULK_LEN,
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        max_line_len: int | None = None,
     ) -> None:
         self._requests = requests
         self._keep_attributes = keep_attributes
+        self.max_bulk_len = max_bulk_len
+        self.max_multibulk_len = max_multibulk_len
+        self.max_depth = max_depth
+        if max_line_len is None:
+            max_line_len = DEFAULT_MAX_INLINE_LEN if requests else DEFAULT_MAX_LINE_LEN
+        self.max_line_len = max_line_len
+        # Where the next search for a line terminator starts, so a long
+        # line arriving in small pieces is scanned once, not once per piece.
+        self._scan_from = 0
         self._buf = bytearray()
         self._pos = 0
         self._stack: list[_Frame] = []
@@ -151,8 +186,22 @@ class RespParser:
             del self._buf[: self._pos]
             self._pos = 0
 
+    def _find_terminator(self, terminator: bytes, what: str) -> int:
+        start = max(self._pos, self._scan_from)
+        end = self._buf.find(terminator, start)
+        if end < 0:
+            if len(self._buf) - self._pos > self.max_line_len:
+                raise ProtocolError(f"too big {what}")
+            # The terminator may straddle the next chunk.
+            self._scan_from = max(self._pos, len(self._buf) - len(terminator) + 1)
+            return -1
+        self._scan_from = 0
+        if end - self._pos > self.max_line_len:
+            raise ProtocolError(f"too big {what}")
+        return end
+
     def _read_line(self) -> bytes | None:
-        end = self._buf.find(b"\r\n", self._pos)
+        end = self._find_terminator(b"\r\n", "line")
         if end < 0:
             return None
         line = bytes(self._buf[self._pos : end])
@@ -195,7 +244,7 @@ class RespParser:
                 return value
 
     def _read_inline(self) -> Any:
-        end = self._buf.find(b"\n", self._pos)
+        end = self._find_terminator(b"\n", "inline request")
         if end < 0:
             return NEED_MORE
         line = bytes(self._buf[self._pos : end]).rstrip(b"\r")
@@ -210,6 +259,8 @@ class RespParser:
         if n <= 0:
             # Redis treats "*0" and "*-1" as empty commands and moves on.
             return _CONTINUE
+        if n > self.max_multibulk_len:
+            raise ProtocolError("invalid multibulk length")
         self._stack.append(_Frame(_ARRAY, n))
         return _CONTINUE
 
@@ -218,7 +269,7 @@ class RespParser:
             got = line[:1].decode("latin-1") or "\\r\\n"
             raise ProtocolError(f"expected '$', got '{got}'")
         n = _parse_int(line[1:], "bulk length")
-        if n < 0:
+        if n < 0 or n > self.max_bulk_len:
             raise ProtocolError("invalid bulk length")
         self._bulk_kind = _BULK
         self._bulk_len = n
@@ -259,7 +310,7 @@ class RespParser:
             n = _parse_int(rest, "bulk length")
             if n == -1 and kind == _BULK:
                 return None
-            if n < 0:
+            if n < 0 or n > self.max_bulk_len:
                 raise ProtocolError("invalid bulk length")
             self._bulk_kind = kind
             self._bulk_len = n
@@ -291,12 +342,14 @@ class RespParser:
         n = _parse_int(rest, "aggregate length")
         if n == -1 and kind == _ARRAY:
             return None
-        if n < 0:
-            raise ProtocolError("invalid multibulk length")
         size = 2 * n if kind in (_MAP, _ATTR) else n
+        if n < 0 or size > self.max_multibulk_len:
+            raise ProtocolError("invalid multibulk length")
         frame = _Frame(kind, size)
         if size == 0:
             return self._build(frame)
+        if len(self._stack) >= self.max_depth:
+            raise ProtocolError("nesting too deep")
         self._stack.append(frame)
         return _CONTINUE
 
@@ -324,6 +377,8 @@ class RespParser:
             return {_hashable(items[i]): items[i + 1] for i in range(0, len(items), 2)}
         if frame.kind == _ATTR:
             attrs = {_hashable(items[i]): items[i + 1] for i in range(0, len(items), 2)}
+            if len(self._stack) >= self.max_depth:
+                raise ProtocolError("nesting too deep")
             self._stack.append(_Frame(_ATTRIBUTED, 1, attributes=attrs))
             return _CONTINUE
         # The only kind left is _ATTRIBUTED: the value after an attribute map.

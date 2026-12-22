@@ -244,3 +244,101 @@ def test_split_args(line: bytes, args: list[bytes]) -> None:
 def test_split_args_rejects_bad_quotes(line: bytes) -> None:
     with pytest.raises(ValueError, match="quote"):
         split_args(line)
+
+
+def expect_error(parser: RespParser, data: bytes, message: str) -> None:
+    parser.feed(data)
+    with pytest.raises(ProtocolError, match=re.escape(message)):
+        parser.gets()
+
+
+def test_bulk_length_limit() -> None:
+    p = RespParser(max_bulk_len=10)
+    p.feed(b"$10\r\n0123456789\r\n")
+    assert p.gets() == b"0123456789"
+    expect_error(p, b"$11\r\n", "invalid bulk length")
+    expect_error(RespParser(max_bulk_len=4), b"!5\r\n", "invalid bulk length")
+
+
+def test_request_bulk_length_limit() -> None:
+    p = RespParser(requests=True, max_bulk_len=3)
+    expect_error(p, b"*1\r\n$4\r\n", "invalid bulk length")
+
+
+def test_multibulk_length_limit() -> None:
+    expect_error(RespParser(max_multibulk_len=2), b"*3\r\n", "invalid multibulk length")
+    expect_error(RespParser(max_multibulk_len=2), b"%2\r\n", "invalid multibulk length")
+    p = RespParser(requests=True, max_multibulk_len=2)
+    expect_error(p, b"*3\r\n", "invalid multibulk length")
+
+
+def test_depth_limit() -> None:
+    p = RespParser(max_depth=3)
+    p.feed(b"*1\r\n*1\r\n*1\r\n:1\r\n")
+    assert p.gets() == [[[1]]]
+    expect_error(p, b"*1\r\n*1\r\n*1\r\n*1\r\n", "nesting too deep")
+
+
+def test_chained_attributes_hit_the_depth_limit() -> None:
+    expect_error(RespParser(max_depth=4), b"|0\r\n" * 10, "nesting too deep")
+
+
+def test_empty_aggregates_do_not_count_towards_depth() -> None:
+    p = RespParser(max_depth=1)
+    p.feed(b"*1\r\n*0\r\n")
+    assert p.gets() == [[]]
+
+
+def test_line_length_limit_without_terminator() -> None:
+    p = RespParser(max_line_len=8)
+    p.feed(b"+1234567")
+    assert p.gets() is NEED_MORE
+    expect_error(p, b"89", "too big line")
+
+
+def test_line_length_limit_with_terminator() -> None:
+    expect_error(RespParser(max_line_len=4), b"+123456\r\n", "too big line")
+
+
+def test_inline_request_limit() -> None:
+    p = RespParser(requests=True)
+    p.feed(b"A" * 1000)
+    assert p.gets() is NEED_MORE
+    expect_error(p, b"A" * (64 * 1024), "too big inline request")
+
+
+def test_limits_can_be_tightened_between_values() -> None:
+    p = RespParser(requests=True)
+    p.feed(b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+    assert p.gets() == [b"a", b"b"]
+    p.max_multibulk_len = 1
+    expect_error(p, b"*2\r\n", "invalid multibulk length")
+
+
+def test_terminator_split_across_feeds() -> None:
+    p = RespParser()
+    for chunk in (b"+O", b"K\r", b"\n"):
+        p.feed(chunk)
+        value = p.gets()
+    assert value == SimpleString(b"OK")
+
+
+def test_long_line_in_small_pieces() -> None:
+    p = RespParser()
+    payload = b"x" * 20000
+    p.feed(b"+")
+    for i in range(0, len(payload), 7):
+        p.feed(payload[i : i + 7])
+        assert p.gets() is NEED_MORE
+    p.feed(b"\r")
+    assert p.gets() is NEED_MORE
+    p.feed(b"\n")
+    assert p.gets() == SimpleString(payload)
+
+
+def test_large_bulk_payload_is_compacted() -> None:
+    p = RespParser()
+    data = encode([b"z" * 70000, b"tail"], 3) * 3
+    p.feed(data)
+    assert list(p) == [[b"z" * 70000, b"tail"]] * 3
+    assert p.idle
