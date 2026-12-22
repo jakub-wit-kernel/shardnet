@@ -1,21 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Conditional requests (RFC 9110 section 13): validators and preconditions.
+"""Conditional and range requests (RFC 9110 sections 13 and 14).
 
 Any handler that knows an ETag or a modification time for its resource
 can call :func:`evaluate` and answer 304 Not Modified or 412
 Precondition Failed instead of producing the body. The preconditions
 are evaluated in the order the RFC prescribes, so If-None-Match wins
 over If-Modified-Since and If-Match over If-Unmodified-Since.
+
+Only single byte ranges are served. A request for several ranges is
+answered with the whole representation, which RFC 9110 allows and which
+avoids multipart/byteranges responses that amplify small requests into
+large ones.
 """
 
 from __future__ import annotations
 
 import os
+import re
 
 from .dates import parse_http_date
+from .errors import HttpError
 from .headers import Headers
 
-__all__ = ["etag_for_stat", "etag_matches", "evaluate"]
+__all__ = ["etag_for_stat", "etag_matches", "evaluate", "if_range_holds", "parse_range"]
+
+_RANGE = re.compile(r"bytes=\s*(\d*)\s*-\s*(\d*)\s*")
 
 
 def etag_for_stat(info: os.stat_result) -> str:
@@ -85,3 +94,55 @@ def evaluate(
 
 def _date(value: str | None) -> float | None:
     return None if value is None else parse_http_date(value)
+
+
+def if_range_holds(
+    headers: Headers, *, etag: str | None, last_modified: float | None
+) -> bool:
+    """Whether a Range header may be honoured given If-Range.
+
+    If-Range carries either an ETag (strong comparison) or a date (exact
+    match); anything else means the client's copy is stale, so the full
+    representation is sent instead of a range.
+    """
+    value = headers.get("if-range")
+    if value is None:
+        return True
+    value = value.strip()
+    if value.startswith(('"', "W/")):
+        return etag is not None and etag_matches(value, etag, weak=False)
+    date = parse_http_date(value)
+    return date is not None and last_modified is not None and int(last_modified) == date
+
+
+def parse_range(header: str, size: int) -> tuple[int, int] | None:
+    """The single byte range ``(first, last)`` (inclusive) of ``header``.
+
+    Returns None when the header should be ignored (bad syntax, another
+    unit, several ranges). Raises 416 with ``Content-Range: bytes */size``
+    when the range lies wholly outside the representation.
+    """
+    match = _RANGE.fullmatch(header.strip())
+    if match is None:
+        return None
+    first_text, last_text = match.groups()
+    if len(first_text) > 18 or len(last_text) > 18:
+        return None
+    if not first_text:
+        if not last_text:
+            return None
+        suffix = int(last_text)
+        if suffix == 0 or size == 0:
+            raise _unsatisfiable(size)
+        return max(0, size - suffix), size - 1
+    first = int(first_text)
+    last = int(last_text) if last_text else None
+    if last is not None and last < first:
+        return None
+    if first >= size:
+        raise _unsatisfiable(size)
+    return first, size - 1 if last is None else min(last, size - 1)
+
+
+def _unsatisfiable(size: int) -> HttpError:
+    return HttpError(416, headers=[("Content-Range", f"bytes */{size}")])

@@ -24,7 +24,7 @@ import stat
 from pathlib import Path
 from typing import BinaryIO
 
-from .conditional import etag_for_stat, evaluate
+from .conditional import etag_for_stat, evaluate, if_range_holds, parse_range
 from .dates import format_http_date
 from .errors import HttpError
 from .message import Request, Response
@@ -128,6 +128,18 @@ class StaticFiles:
             return Response(b"", status=304, headers=validators)
         if decided is not None:
             raise HttpError(decided)
+        size = info.st_size
+        span = None
+        range_header = request.headers.get("range")
+        if (
+            range_header is not None
+            and request.method == "GET"
+            and if_range_holds(
+                request.headers, etag=validators[0][1], last_modified=info.st_mtime
+            )
+        ):
+            span = parse_range(range_header, size)
+        first, last = span if span is not None else (0, size - 1)
         try:
             handle = path.open("rb")
         except PermissionError:
@@ -135,12 +147,16 @@ class StaticFiles:
         except OSError:
             raise HttpError(404) from None
         response = Response.streaming(
-            FileStream(handle, 0, info.st_size, self.chunk_size),
+            FileStream(handle, first, last - first + 1, self.chunk_size),
+            status=200 if span is None else 206,
             content_type=guess_type(path.name),
             headers=validators,
         )
-        response.headers.set("Content-Length", str(info.st_size))
+        response.headers.set("Content-Length", str(last - first + 1))
+        response.headers.set("Accept-Ranges", "bytes")
         response.headers.set("X-Content-Type-Options", "nosniff")
+        if span is not None:
+            response.headers.set("Content-Range", f"bytes {first}-{last}/{size}")
         return response
 
 
