@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Tests (${{ matrix.cc }}${{ matrix.san && format(', {0}', matrix.san) || '' }})
@@ -92,3 +96,86 @@ jobs:
             cat mem.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- Python package (python/) -------------------------------------------
+
+  python-lint:
+    name: Python lint and types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - run: uv sync --locked --python 3.12
+      - name: ruff check
+        run: uv run ruff check --output-format github .
+      - name: ruff format
+        run: uv run ruff format --check .
+      - name: mypy (strict)
+        run: uv run mypy
+
+  python-test:
+    name: Python tests (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - run: uv sync --locked --python ${{ matrix.python }}
+      - name: pytest
+        run: >
+          uv run pytest -q --durations=15
+          --cov=shardnet --cov-report=term --cov-report=xml
+          --junitxml=junit.xml
+      - name: Coverage summary
+        if: always() && matrix.python == '3.12'
+        run: |
+          {
+            echo "## Python coverage"
+            echo '```'
+            uv run coverage report --skip-covered | tail -n 40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-test-results-${{ matrix.python }}
+          path: |
+            python/junit.xml
+            python/coverage.xml
+          if-no-files-found: ignore
+
+  python-package:
+    name: Python package build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Install the wheel into a clean environment
+        run: |
+          uv venv /tmp/clean --python 3.12
+          uv pip install --python /tmp/clean/bin/python dist/*.whl
+          /tmp/clean/bin/shardnet --version
+          /tmp/clean/bin/shardnet --help
