@@ -82,3 +82,34 @@ def test_run_workload_uses_a_fresh_loop() -> None:
     snap = run_workload(workload(1, warmup=0, duration=0.05, connect_timeout=0.2))
     assert snap.requests == 0
     assert snap.errors["connect"] >= 1
+
+
+async def test_silent_server_causes_timeouts_and_reconnects() -> None:
+    async with servers.Server(servers.silent) as srv:
+        w = workload(srv.port, conns=1, warmup=0, duration=0.3, timeout=0.04)
+        snap = await Engine(w).run()
+    assert snap.requests == 0
+    assert snap.errors["timeout"] >= 2
+    assert srv.accepted >= 2
+
+
+async def test_slow_server_slower_than_the_timeout() -> None:
+    async with servers.Server(servers.delayed_echo(0.2)) as srv:
+        w = workload(srv.port, conns=1, depth=1, warmup=0, duration=0.15, timeout=0.03)
+        snap = await Engine(w).run()
+    assert snap.errors["timeout"] >= 1
+    assert snap.requests == 0
+
+
+async def test_slow_server_within_the_timeout_shows_in_latency() -> None:
+    async with servers.Server(servers.delayed_echo(0.02)) as srv:
+        w = workload(srv.port, conns=1, depth=1, warmup=0, duration=0.15)
+        snap = await Engine(w).run()
+    assert snap.error_total == 0
+    assert snap.hist.min is not None
+    assert snap.hist.min >= 20_000_000
+
+
+def test_sweep_interval_is_a_quarter_of_the_timeout() -> None:
+    assert Engine(workload(1, timeout=0.4)).sweep_interval() == 0.1
+    assert Engine(workload(1, timeout=60)).sweep_interval() == 0.25

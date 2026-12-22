@@ -176,3 +176,17 @@ def line_server(reply: Callable[[bytes], bytes]) -> Handler:
             await writer.drain()
 
     return handler
+
+
+def delayed_echo(delay: float) -> Handler:
+    """Echo each chunk after ``delay`` seconds: a slow server."""
+
+    async def handler(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        while data := await reader.read(65536):
+            await asyncio.sleep(delay)
+            writer.write(data)
+            await writer.drain()
+
+    return handler

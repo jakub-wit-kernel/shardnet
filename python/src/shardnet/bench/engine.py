@@ -15,6 +15,9 @@ that window are not recorded, as in ``snbench``.
 
 The closed loop lives here: every freed pipeline slot is refilled at
 once, so each connection always has ``depth`` requests in flight.
+
+A sweeper task expires requests a quarter of the timeout at a time, so
+a timeout fires at most 25% late without a timer per request.
 """
 
 from __future__ import annotations
@@ -137,6 +140,20 @@ class Engine:
         if not self.done and conn.alive:
             conn.send(self.clock(), freed)
 
+    def sweep_interval(self) -> float:
+        """How often to look for expired requests: a quarter of the timeout."""
+        w = self.workload
+        limit = w.udp_loss if w.proto == "udp" else w.timeout
+        return min(max(limit / 4, 0.001), 0.25)
+
+    async def _sweep(self) -> None:
+        interval = self.sweep_interval()
+        while not self.done:
+            await asyncio.sleep(interval)
+            now = self.clock()
+            for conn in list(self._open):
+                conn.expire(now)
+
     async def _sleep_until(self, at_ns: int) -> None:
         delay = (at_ns - self.clock()) / 1e9
         if delay > 0:
@@ -149,6 +166,7 @@ class Engine:
         measure_at = start + int(w.warmup * 1e9)
         end_at = measure_at + int(w.duration * 1e9)
         tasks = [asyncio.create_task(s.run()) for s in self._slots]
+        tasks.append(asyncio.create_task(self._sweep()))
         try:
             await self._sleep_until(measure_at)
             self.recorder.start_measuring()
