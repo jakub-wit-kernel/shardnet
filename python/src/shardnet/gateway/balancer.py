@@ -15,17 +15,25 @@ from __future__ import annotations
 
 import abc
 import random
-from collections.abc import Sequence
-from typing import ClassVar
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import ClassVar, Literal
+
+from shardnet.http.headers import Headers
 
 from .endpoint import Endpoint
+from .hashring import HashRing
 
 __all__ = [
+    "BALANCERS",
     "Balancer",
+    "ConsistentHash",
+    "HashKey",
     "LeastConnections",
     "PowerOfTwoChoices",
     "RoundRobin",
     "SmoothWeighted",
+    "make_balancer",
 ]
 
 
@@ -139,3 +147,100 @@ class PowerOfTwoChoices(Balancer):
         a, b = self._rng.sample(range(len(candidates)), 2)
         first, second = candidates[a], candidates[b]
         return first if first.load(now) <= second.load(now) else second
+
+
+@dataclass(frozen=True, slots=True)
+class HashKey:
+    """Where a request's consistent-hashing key comes from.
+
+    Spelled ``ip`` (the derived client address), ``header:<name>`` or
+    ``cookie:<name>`` in configuration.
+    """
+
+    source: Literal["ip", "header", "cookie"]
+    name: str = ""
+
+    @classmethod
+    def parse(cls, text: str) -> HashKey:
+        kind, _, name = text.partition(":")
+        kind = kind.strip().lower()
+        name = name.strip()
+        if kind == "ip" and not name:
+            return cls("ip")
+        if kind == "header" and name:
+            return cls("header", name)
+        if kind == "cookie" and name:
+            return cls("cookie", name)
+        raise ValueError(
+            f"invalid hash key {text!r} (use ip, header:<name> or cookie:<name>)"
+        )
+
+    def extract(
+        self, client_ip: str, headers: Headers, cookies: dict[str, str]
+    ) -> str | None:
+        """The key for one request, or None when it has none."""
+        if self.source == "ip":
+            return client_ip
+        if self.source == "header":
+            return headers.get(self.name)
+        return cookies.get(self.name)
+
+    def __str__(self) -> str:
+        return self.source if self.source == "ip" else f"{self.source}:{self.name}"
+
+
+class ConsistentHash(Balancer):
+    """Requests with the same key go to the same endpoint.
+
+    The ring holds every configured endpoint, available or not, so an
+    endpoint going down only moves its own keys, and they come back to
+    it when it recovers. Requests without a key fall back to
+    round-robin.
+    """
+
+    name = "consistent_hash"
+
+    def __init__(self, endpoints: Iterable[Endpoint], virtual_nodes: int = 160) -> None:
+        eps = list(endpoints)
+        self.ring = HashRing(((e.key, e.weight) for e in eps), virtual_nodes)
+        self._fallback = RoundRobin()
+
+    def pick(
+        self, candidates: Sequence[Endpoint], now: float, key: str | None = None
+    ) -> Endpoint:
+        if key is not None:
+            by_key = {ep.key: ep for ep in candidates}
+            owner = self.ring.lookup(key, by_key.__contains__)
+            if owner is not None:
+                return by_key[owner]
+        return self._fallback.pick(candidates, now)
+
+
+BALANCERS = (
+    RoundRobin.name,
+    SmoothWeighted.name,
+    LeastConnections.name,
+    PowerOfTwoChoices.name,
+    ConsistentHash.name,
+)
+
+
+def make_balancer(
+    name: str,
+    endpoints: Sequence[Endpoint],
+    *,
+    virtual_nodes: int = 160,
+    rng: random.Random | None = None,
+) -> Balancer:
+    """The balancer called ``name`` (one of :data:`BALANCERS`)."""
+    if name == RoundRobin.name:
+        return RoundRobin()
+    if name == SmoothWeighted.name:
+        return SmoothWeighted()
+    if name == LeastConnections.name:
+        return LeastConnections()
+    if name == PowerOfTwoChoices.name:
+        return PowerOfTwoChoices(rng)
+    if name == ConsistentHash.name:
+        return ConsistentHash(endpoints, virtual_nodes)
+    raise ValueError(f"unknown balancer {name!r} (choose from {', '.join(BALANCERS)})")
