@@ -4,7 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
+
+from shardnet.mq import messages as m
+from shardnet.mq.codec import Frame, FrameDecoder, encode_frame
+from shardnet.mq.schema import Struct
 
 
 class FakeClock:
@@ -27,3 +32,53 @@ async def wait_for(
         if loop.time() > deadline:
             raise AssertionError("condition not reached before the deadline")
         await asyncio.sleep(interval)
+
+
+class RawConnection:
+    """A bare framed connection, for poking the broker with exact bytes."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader = reader
+        self.writer = writer
+        self.decoder = FrameDecoder()
+        self.next_id = 1
+
+    @classmethod
+    async def open(cls, port: int) -> RawConnection:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        return cls(reader, writer)
+
+    def send(self, key: m.ApiKey, body: Struct, version: int = 0) -> int:
+        rid = self.next_id
+        self.next_id += 1
+        self.writer.write(encode_frame(m.encode_request(key, version, rid, body)))
+        return rid
+
+    async def receive(self) -> Frame:
+        async with asyncio.timeout(5):
+            while True:
+                frames = self.decoder.feed(await self.reader.read(65536) or b"")
+                if frames:
+                    assert len(frames) == 1
+                    return frames[0]
+                if self.reader.at_eof():
+                    raise ConnectionError("closed by the broker")
+
+    async def call(self, key: m.ApiKey, body: Struct, version: int = 0) -> Struct:
+        rid = self.send(key, body, version)
+        frame = await self.receive()
+        assert frame.request_id == rid
+        return m.decode_response(frame, m.APIS[key], version)
+
+    async def closed_by_peer(self) -> bool:
+        """Wait for the broker to close the connection, then close our end."""
+        async with asyncio.timeout(5):
+            while await self.reader.read(65536):
+                pass
+        await self.close()
+        return True
+
+    async def close(self) -> None:
+        self.writer.close()
+        with contextlib.suppress(ConnectionError, OSError):
+            await self.writer.wait_closed()
