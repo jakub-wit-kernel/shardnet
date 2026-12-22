@@ -12,6 +12,10 @@ State machine, as in ``server.c``::
     OPEN --close()--> CLOSING --(output flushed)--> FINAL --> DEAD
       \\--error / abort / limit / timeout ---------> FINAL --> DEAD
 
+A peer FIN (half-close) moves an open connection to ``CLOSING`` too:
+nothing more will arrive, but everything already queued is delivered
+before the socket closes.
+
 ``FINAL`` is the window in which ``on_close`` runs. ``send()`` raises and
 ``close()`` is a no-op there, and the close path is never re-entered.
 """
@@ -49,6 +53,7 @@ class Connection(asyncio.BufferedProtocol):
 
     __slots__ = (
         "_in",
+        "_peer_eof",
         "_queued",
         "_read_paused",
         "_shard",
@@ -66,6 +71,7 @@ class Connection(asyncio.BufferedProtocol):
         self._in: bytearray | None = None
         self._queued = 0
         self._read_paused = False
+        self._peer_eof = False
         self.id = 0
         """Unique per server: the worker index in the top 16 bits."""
         self.peer: PeerAddress | None = None
@@ -97,6 +103,11 @@ class Connection(asyncio.BufferedProtocol):
         if self._transport is None or self._state is State.DEAD:
             return 0
         return self._transport.get_write_buffer_size()
+
+    @property
+    def peer_eof(self) -> bool:
+        """Whether the peer has half-closed its side."""
+        return self._peer_eof
 
     @property
     def read_paused(self) -> bool:
@@ -226,6 +237,12 @@ class Connection(asyncio.BufferedProtocol):
             )
             self._destroy("input limit")
 
+    def eof_received(self) -> bool:
+        self._peer_eof = True
+        self.close()
+        # Keep the transport: close() is already flushing it.
+        return True
+
     def pause_writing(self) -> None:
         if self._read_paused:
             return
@@ -245,7 +262,7 @@ class Connection(asyncio.BufferedProtocol):
         if exc is not None:
             self._destroy(f"error: {exc}")
         elif self._state is State.CLOSING:
-            self._destroy("local close")
+            self._destroy("peer eof" if self._peer_eof else "local close")
         else:
             self._destroy("hangup")
 
