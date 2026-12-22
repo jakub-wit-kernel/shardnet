@@ -328,3 +328,16 @@ async def test_keep_alive_round_trips_are_not_delayed_by_nagle() -> None:
         for _ in range(50):
             assert (await client.request(get())).body == b"x"
         assert loop.time() - start < 1.0
+
+
+async def test_body_arriving_with_its_head_does_not_stall() -> None:
+    # More than max_pipelined bytes of body in the same segments as the
+    # head used to pause reading as if they were pipelined requests; the
+    # body stream, still under its own high-water mark, never resumed it.
+    for size in (200 * 1024, 900 * 1024):  # under the 1 MiB default limit
+        body = bytes(range(256)) * (size // 256)
+        async with serve() as (_, client):
+            head = f"POST /big HTTP/1.1\r\nHost: t\r\nContent-Length: {size}\r\n\r\n"
+            r = await client.request(head.encode() + body)
+            assert r.status == 200
+            assert r.body == f"POST /big {size}\n".encode() + body

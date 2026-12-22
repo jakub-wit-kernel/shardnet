@@ -285,6 +285,13 @@ class HttpConnection(asyncio.Protocol):
         self._body = body
         self._body_error = None
         self._pump()
+        # Body bytes that arrived with the head were buffered before this
+        # stream existed, and past max_pipelined that paused reading as if
+        # they were pipelined requests. The stream only resumes reading if
+        # it paused it itself, so hand flow control over to it here, unless
+        # it is already over its own high-water mark.
+        if not body.finished and body.buffered <= self._config.body_buffer:
+            self._resume_reading()
         self._arm_body_timer()
         request = Request(
             head, body, client=self.peer, max_body=self._config.limits.max_body
