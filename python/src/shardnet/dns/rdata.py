@@ -25,11 +25,16 @@ from typing import ClassVar, Self, TypeVar
 from .constants import RRType, type_to_text
 from .errors import TextError, WireError
 from .name import Name
-from .text import Token
+from .text import Token, parse_int, parse_ttl
 from .wire import Reader, Writer
 
 __all__ = [
     "AAAA",
+    "CNAME",
+    "MX",
+    "NS",
+    "PTR",
+    "SOA",
     "A",
     "GenericRdata",
     "Rdata",
@@ -188,6 +193,109 @@ class AAAA(Rdata):
             return cls(ipaddress.IPv6Address(tokens[0].text))
         except ValueError as e:
             raise TextError(str(e)) from None
+
+
+@dataclass(frozen=True, slots=True)
+class _SingleName(Rdata):
+    """Rdata that is one domain name (RFC 1035 types, so compressible)."""
+
+    target: Name
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        w.name(self.target, compress=compress)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        return cls(r.name())
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return _name_text(self.target, origin)
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        _expect(tokens, 1, RRType(cls.rrtype))
+        return cls(_parse_name(tokens[0], origin))
+
+
+@_register(RRType.NS)
+@dataclass(frozen=True, slots=True)
+class NS(_SingleName):
+    pass
+
+
+@_register(RRType.CNAME)
+@dataclass(frozen=True, slots=True)
+class CNAME(_SingleName):
+    pass
+
+
+@_register(RRType.PTR)
+@dataclass(frozen=True, slots=True)
+class PTR(_SingleName):
+    pass
+
+
+@_register(RRType.SOA)
+@dataclass(frozen=True, slots=True)
+class SOA(Rdata):
+    mname: Name
+    rname: Name
+    serial: int
+    refresh: int
+    retry: int
+    expire: int
+    minimum: int
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        w.name(self.mname, compress=compress)
+        w.name(self.rname, compress=compress)
+        for value in (self.serial, self.refresh, self.retry, self.expire, self.minimum):
+            w.u32(value)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        return cls(r.name(), r.name(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32())
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return (
+            f"{_name_text(self.mname, origin)} {_name_text(self.rname, origin)} "
+            f"{self.serial} {self.refresh} {self.retry} {self.expire} {self.minimum}"
+        )
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        _expect(tokens, 7, RRType.SOA)
+        return cls(
+            _parse_name(tokens[0], origin),
+            _parse_name(tokens[1], origin),
+            parse_int(tokens[2], 32, "SOA serial"),
+            *(parse_ttl(t) for t in tokens[3:7]),
+        )
+
+
+@_register(RRType.MX)
+@dataclass(frozen=True, slots=True)
+class MX(Rdata):
+    preference: int
+    exchange: Name
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        w.u16(self.preference)
+        w.name(self.exchange, compress=compress)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        return cls(r.u16(), r.name())
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return f"{self.preference} {_name_text(self.exchange, origin)}"
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        _expect(tokens, 2, RRType.MX)
+        return cls(
+            parse_int(tokens[0], 16, "MX preference"), _parse_name(tokens[1], origin)
+        )
 
 
 def decode_rdata(rrtype: int, r: Reader) -> Rdata:

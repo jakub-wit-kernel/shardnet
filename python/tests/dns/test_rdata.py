@@ -10,6 +10,11 @@ from shardnet.dns.errors import TextError, WireError
 from shardnet.dns.name import Name
 from shardnet.dns.rdata import (
     AAAA,
+    CNAME,
+    MX,
+    NS,
+    PTR,
+    SOA,
     A,
     GenericRdata,
     Rdata,
@@ -108,3 +113,66 @@ def test_generic_form_for_a_known_type_decodes_it() -> None:
 def test_bad_generic_text(text: str) -> None:
     with pytest.raises(TextError):
         from_text(65280, text)
+
+
+@pytest.mark.parametrize(
+    ("cls", "rrtype"), [(NS, RRType.NS), (CNAME, RRType.CNAME), (PTR, RRType.PTR)]
+)
+def test_single_name_types(cls: type[NS], rrtype: int) -> None:
+    rdata = from_text(rrtype, "ns1")
+    assert rdata == cls(Name.from_text("ns1.example.com."))
+    assert rdata.to_text() == "ns1.example.com."
+    assert rdata.to_text(ORIGIN) == "ns1"
+    check_round_trips(rrtype, rdata)
+
+
+def test_soa_with_ttl_units() -> None:
+    rdata = from_text(RRType.SOA, "ns1 hostmaster 2026122201 1h 15m 1w 300")
+    assert rdata == SOA(
+        Name.from_text("ns1.example.com."),
+        Name.from_text("hostmaster.example.com."),
+        2026122201,
+        3600,
+        900,
+        604800,
+        300,
+    )
+    assert rdata.to_text(ORIGIN) == "ns1 hostmaster 2026122201 3600 900 604800 300"
+    check_round_trips(RRType.SOA, rdata)
+
+
+def test_soa_field_errors() -> None:
+    with pytest.raises(TextError, match="needs 7 fields"):
+        from_text(RRType.SOA, "ns1 hostmaster 1 2 3 4")
+    with pytest.raises(TextError, match="SOA serial"):
+        from_text(RRType.SOA, "ns1 hostmaster 4294967296 1 2 3 4")
+
+
+def test_mx() -> None:
+    rdata = from_text(RRType.MX, "10 mail.example.net.")
+    assert rdata == MX(10, Name.from_text("mail.example.net."))
+    assert rdata.to_text(ORIGIN) == "10 mail.example.net."
+    check_round_trips(RRType.MX, rdata)
+    with pytest.raises(TextError, match="MX preference"):
+        from_text(RRType.MX, "65536 mail")
+    with pytest.raises(TextError, match="needs 2 fields"):
+        from_text(RRType.MX, "10")
+
+
+def test_rdata_names_compress_against_the_message() -> None:
+    w = Writer()
+    w.name(ORIGIN)
+    MX(5, Name.from_text("mx.example.com.")).to_wire(w)
+    assert w.getvalue()[13:] == b"\x00\x05\x02mx\xc0\x00"
+    r = Reader(w.getvalue())
+    r.name()
+    assert decode_rdata(RRType.MX, r) == MX(5, Name.from_text("mx.example.com."))
+
+
+def test_truncated_and_oversized_rdata() -> None:
+    with pytest.raises(WireError, match="truncated"):
+        decode_rdata(RRType.MX, Reader(b"\x00"))
+    with pytest.raises(WireError, match="truncated"):
+        decode_rdata(RRType.SOA, Reader(b"\x00\x00\x00\x00\x00\x01"))
+    with pytest.raises(WireError, match="1 trailing bytes in MX"):
+        decode_rdata(RRType.MX, Reader(b"\x00\x01\x00!"))
