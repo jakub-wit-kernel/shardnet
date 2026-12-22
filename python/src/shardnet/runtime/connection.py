@@ -107,6 +107,12 @@ class Connection(asyncio.BufferedProtocol):
         return self._transport.get_write_buffer_size()
 
     @property
+    def writable(self) -> bool:
+        """Open and not backed up: more output will not grow the queue past
+        ``max_pending_out``. See ``Handler.on_writable``."""
+        return self._state is State.OPEN and not self._read_paused
+
+    @property
     def peer_eof(self) -> bool:
         """Whether the peer has half-closed its side."""
         return self._peer_eof
@@ -273,8 +279,16 @@ class Connection(asyncio.BufferedProtocol):
         if not self._read_paused:
             return
         self._read_paused = False
-        if self._state is State.OPEN and self._transport is not None:
-            self._transport.resume_reading()
+        if self._state is not State.OPEN or self._transport is None:
+            return
+        self._transport.resume_reading()
+        try:
+            self._shard.handler.on_writable(self)
+        except ConnectionClosedError:
+            self._destroy("send error")
+        except Exception:
+            log.exception("on_writable failed for conn %x", self.id)
+            self._destroy("handler error")
 
     def connection_lost(self, exc: Exception | None) -> None:
         if exc is not None:

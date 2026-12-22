@@ -54,6 +54,15 @@ class Handler:
         ``conn.send()`` raises and ``conn.close()`` does nothing.
         """
 
+    def on_writable(self, conn: Connection) -> None:
+        """Queued output fell back below half of ``max_pending_out``.
+
+        Output driven by input is throttled for free: reading pauses
+        while output is backed up. A handler that produces output on its
+        own (streaming a file, say) should stop while ``conn.writable``
+        is False and continue from here.
+        """
+
     def on_shutdown(self, conn: Connection) -> None:
         """The worker began a graceful stop; by default, ``conn.close()``.
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 
 from shardnet.runtime.config import RuntimeConfig
@@ -126,3 +127,89 @@ async def test_peer_that_does_not_read_cannot_grow_server_memory() -> None:
         assert echoed == payload
         assert 0 < peak <= limit + chunk
         assert w.stats().read_pauses >= 1
+
+
+class Streamer(RecordingHandler):
+    """Sends ``chunks`` chunks on request, pausing while backed up."""
+
+    def __init__(self, chunks: int, size: int) -> None:
+        super().__init__()
+        self.remaining = 0
+        self.chunks = chunks
+        self.chunk = bytes(range(256)) * (size // 256)
+        self.writable_calls = 0
+
+    def on_data(self, conn: Connection, data: memoryview | bytes) -> int:
+        self.remaining = self.chunks
+        self.pump(conn)
+        return len(data)
+
+    def on_writable(self, conn: Connection) -> None:
+        self.writable_calls += 1
+        self.pump(conn)
+
+    def pump(self, conn: Connection) -> None:
+        while self.remaining and conn.writable:
+            conn.send(self.chunk)
+            self.remaining -= 1
+        if not self.remaining:
+            conn.close()
+
+
+def test_on_writable_resumes_a_producer() -> None:
+    h = Streamer(chunks=10, size=256)
+    shard = Shard(0, h, RuntimeConfig(max_pending_out=600))
+    conn = Connection(shard)
+    t = FakeTransport(conn)
+    conn.connection_made(t)
+    t.kernel_room = 0
+    t.feed(b"go")
+    assert h.remaining == 7  # 768 bytes queued > 600: paused
+    assert not conn.writable
+    t.drain(500)
+    assert h.writable_calls == 1
+    while conn.state is not State.DEAD:
+        t.drain(256)
+    assert bytes(t.sent) == h.chunk * 10
+    assert shard.snapshot().read_pauses >= 2
+
+
+def test_on_writable_errors_close_the_connection(log_stream: io.StringIO) -> None:
+    class Broken(RecordingHandler):
+        def on_writable(self, conn: Connection) -> None:
+            raise RuntimeError("producer failed")
+
+    shard = Shard(0, Broken(), RuntimeConfig(max_pending_out=10))
+    conn = Connection(shard)
+    t = FakeTransport(conn)
+    conn.connection_made(t)
+    t.kernel_room = 0
+    t.feed(b"x" * 20)
+    t.drain()
+    assert conn.state is State.DEAD
+    assert "producer failed" in log_stream.getvalue()
+
+
+async def test_streaming_to_a_slow_reader_stays_bounded() -> None:
+    limit = 64 * 1024
+    h = Streamer(chunks=128, size=16 * 1024)
+
+    class SmallBufferStreamer(SmallSendBuffer, Streamer):
+        pass
+
+    handler = SmallBufferStreamer(chunks=128, size=16 * 1024)
+    async with running_worker(handler, max_pending_out=limit) as w:
+        reader, writer = await connect(w.tcp_port, rcvbuf=4096)
+        writer.write(b"go")
+        peak = 0
+        received = bytearray()
+        while True:
+            peak = max(peak, w.stats().pending_out)
+            chunk = await asyncio.wait_for(reader.read(8192), 10)
+            if not chunk:
+                break
+            received += chunk
+        writer.close()
+    assert bytes(received) == h.chunk * 128
+    assert peak <= limit + 16 * 1024
+    assert handler.writable_calls > 0
