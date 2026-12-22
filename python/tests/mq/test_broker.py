@@ -13,22 +13,23 @@ from shardnet.mq.broker import Broker
 from shardnet.mq.codec import HEADER_SIZE, Frame, encode_frame
 from shardnet.mq.errors import ErrorCode, MQError
 
-from .conftest import StartBroker, broker_config
-from .helpers import RawConnection, wait_for
+from .conftest import OpenRaw, StartBroker, broker_config
+from .helpers import wait_for
 
 
-async def test_api_versions_lists_served_apis(broker: Broker) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_api_versions_lists_served_apis(
+    open_raw: OpenRaw, broker: Broker
+) -> None:
+    conn = await open_raw(broker)
     resp = await conn.call(m.ApiKey.API_VERSIONS, m.ApiVersionsRequest())
     assert isinstance(resp, m.ApiVersionsResponse)
     served = {r.api_key: (r.min_version, r.max_version) for r in resp.apis}
     assert served[m.ApiKey.API_VERSIONS] == (0, 0)
     assert set(served) == set(broker.handlers.table)
-    await conn.close()
 
 
-async def test_topic_admin_round_trip(broker: Broker) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_topic_admin_round_trip(open_raw: OpenRaw, broker: Broker) -> None:
+    conn = await open_raw(broker)
     created = await conn.call(
         m.ApiKey.CREATE_TOPICS,
         m.CreateTopicsRequest(
@@ -76,21 +77,21 @@ async def test_topic_admin_round_trip(broker: Broker) -> None:
     meta = await conn.call(m.ApiKey.METADATA, m.MetadataRequest(None))
     assert isinstance(meta, m.MetadataResponse)
     assert meta.topics == []
-    await conn.close()
 
 
-async def test_unsupported_version_gets_an_error_frame(broker: Broker) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_unsupported_version_gets_an_error_frame(
+    open_raw: OpenRaw, broker: Broker
+) -> None:
+    conn = await open_raw(broker)
     with pytest.raises(MQError) as info:
         await conn.call(m.ApiKey.METADATA, m.MetadataRequest(None), version=5)
     assert info.value.code is ErrorCode.UNSUPPORTED_VERSION
     # The connection survives a per-request error.
     assert await conn.call(m.ApiKey.METADATA, m.MetadataRequest(None))
-    await conn.close()
 
 
-async def test_unknown_api_and_bad_body(broker: Broker) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_unknown_api_and_bad_body(open_raw: OpenRaw, broker: Broker) -> None:
+    conn = await open_raw(broker)
     conn.writer.write(encode_frame(Frame(4242, 0, 9, b"")))
     frame = await conn.receive()
     assert frame.is_error
@@ -100,7 +101,6 @@ async def test_unknown_api_and_bad_body(broker: Broker) -> None:
     conn.writer.write(encode_frame(Frame(m.ApiKey.DELETE_TOPICS, 0, 10, b"\x00")))
     frame = await conn.receive()
     assert m.ErrorBody.from_bytes(frame.payload).error == ErrorCode.INVALID_REQUEST
-    await conn.close()
 
 
 @pytest.mark.parametrize(
@@ -110,44 +110,51 @@ async def test_unknown_api_and_bad_body(broker: Broker) -> None:
         encode_frame(Frame(1, 0, 1, b""))[:2] + b"\x07" + b"\x00" * 30,
     ],
 )
-async def test_garbage_closes_the_connection(broker: Broker, payload: bytes) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_garbage_closes_the_connection(
+    open_raw: OpenRaw, broker: Broker, payload: bytes
+) -> None:
+    conn = await open_raw(broker)
     conn.writer.write(payload)
     assert await conn.closed_by_peer()
     await wait_for(lambda: broker.connection_count == 0)
 
 
-async def test_oversized_frame_closes_the_connection(start_broker: StartBroker) -> None:
+async def test_oversized_frame_closes_the_connection(
+    open_raw: OpenRaw, start_broker: StartBroker
+) -> None:
     broker = await start_broker(max_frame_bytes="32KiB")
-    conn = await RawConnection.open(broker.port)
+    conn = await open_raw(broker)
     header = bytearray(encode_frame(Frame(1, 0, 1, b"")))
     struct.pack_into(">I", header, 12, 33 * 1024)
     conn.writer.write(bytes(header[:HEADER_SIZE]))
     assert await conn.closed_by_peer()
 
 
-async def test_response_frames_from_clients_are_refused(broker: Broker) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_response_frames_from_clients_are_refused(
+    open_raw: OpenRaw, broker: Broker
+) -> None:
+    conn = await open_raw(broker)
     conn.writer.write(encode_frame(Frame(1, 0, 1, b"", flags=1)))
     assert await conn.closed_by_peer()
 
 
-async def test_connection_limit(start_broker: StartBroker) -> None:
+async def test_connection_limit(open_raw: OpenRaw, start_broker: StartBroker) -> None:
     broker = await start_broker(max_connections=1)
-    first = await RawConnection.open(broker.port)
+    first = await open_raw(broker)
     assert await first.call(m.ApiKey.METADATA, m.MetadataRequest(None))
-    second = await RawConnection.open(broker.port)
+    second = await open_raw(broker)
     assert await second.closed_by_peer()
     await first.close()
     await wait_for(lambda: broker.connection_count == 0)
-    third = await RawConnection.open(broker.port)
+    third = await open_raw(broker)
     assert await third.call(m.ApiKey.METADATA, m.MetadataRequest(None))
-    await third.close()
 
 
-async def test_idle_connections_are_closed(start_broker: StartBroker) -> None:
+async def test_idle_connections_are_closed(
+    open_raw: OpenRaw, start_broker: StartBroker
+) -> None:
     broker = await start_broker(idle_timeout="100ms")
-    conn = await RawConnection.open(broker.port)
+    conn = await open_raw(broker)
     assert await conn.closed_by_peer()
 
 
@@ -170,8 +177,10 @@ async def test_topics_persist_across_restart(
     assert len(topic.partitions) == 2
 
 
-async def test_stop_closes_clients_and_refuses_new_work(broker: Broker) -> None:
-    conn = await RawConnection.open(broker.port)
+async def test_stop_closes_clients_and_refuses_new_work(
+    open_raw: OpenRaw, broker: Broker
+) -> None:
+    conn = await open_raw(broker)
     assert await conn.call(m.ApiKey.METADATA, m.MetadataRequest(None))
     await broker.stop(drain=1)
     assert await conn.closed_by_peer()

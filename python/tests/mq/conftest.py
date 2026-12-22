@@ -13,7 +13,10 @@ from shardnet.common.config import build
 from shardnet.mq.broker import Broker
 from shardnet.mq.config import BrokerConfig
 
+from .helpers import RawConnection
+
 StartBroker = Callable[..., Awaitable[Broker]]
+OpenRaw = Callable[[Broker], Awaitable[RawConnection]]
 
 
 def broker_config(data_dir: Path, **overrides: Any) -> BrokerConfig:
@@ -57,3 +60,18 @@ async def start_broker(tmp_path: Path) -> AsyncIterator[StartBroker]:
 @pytest.fixture
 async def broker(start_broker: StartBroker) -> Broker:
     return await start_broker()
+
+
+@pytest.fixture
+async def open_raw() -> AsyncIterator[OpenRaw]:
+    """Factory for raw connections that are closed after the test."""
+    opened: list[RawConnection] = []
+
+    async def open_(broker: Broker) -> RawConnection:
+        conn = await RawConnection.open(broker.port)
+        opened.append(conn)
+        return conn
+
+    yield open_
+    for conn in opened:
+        await conn.close()

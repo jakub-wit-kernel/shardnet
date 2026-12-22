@@ -183,6 +183,7 @@ class Broker:
         self._server: asyncio.Server | None = None
         self._maintenance: asyncio.Task[None] | None = None
         self._lock_fd = -1
+        self._shutdown_waiters: set[asyncio.Future[None]] = set()
         self.address: tuple[str, int] = (config.host, config.port)
 
     def _partition_exists(self, topic: str, partition: int) -> bool:
@@ -278,6 +279,19 @@ class Broker:
             raise MQError(ErrorCode.INVALID_REQUEST, f"{spec.key.name} is not served")
         return await handler(body, client, frame.api_version)
 
+    def watch_shutdown(self, waiter: asyncio.Future[None]) -> bool:
+        """Resolve ``waiter`` when the broker starts stopping.
+
+        Returns False (and registers nothing) if it already has.
+        """
+        if self.closing:
+            return False
+        self._shutdown_waiters.add(waiter)
+        return True
+
+    def unwatch_shutdown(self, waiter: asyncio.Future[None]) -> None:
+        self._shutdown_waiters.discard(waiter)
+
     async def delete_topic(self, name: str) -> None:
         await self.topics.delete(name)
         await self.groups.topic_deleted(name)
@@ -290,6 +304,10 @@ class Broker:
             self._server.close()
         for conn in self._connections:
             conn.reader.feed_eof()
+        for waiter in self._shutdown_waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        self._shutdown_waiters.clear()
         await self.groups.shutdown()
         tasks = [t for conn in self._connections for t in conn.tasks]
         if tasks:

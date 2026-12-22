@@ -41,6 +41,7 @@ class RawConnection:
         self.reader = reader
         self.writer = writer
         self.decoder = FrameDecoder()
+        self.pending: list[Frame] = []
         self.next_id = 1
 
     @classmethod
@@ -56,13 +57,11 @@ class RawConnection:
 
     async def receive(self) -> Frame:
         async with asyncio.timeout(5):
-            while True:
-                frames = self.decoder.feed(await self.reader.read(65536) or b"")
-                if frames:
-                    assert len(frames) == 1
-                    return frames[0]
-                if self.reader.at_eof():
+            while not self.pending:
+                self.pending += self.decoder.feed(await self.reader.read(65536))
+                if not self.pending and self.reader.at_eof():
                     raise ConnectionError("closed by the broker")
+        return self.pending.pop(0)
 
     async def call(self, key: m.ApiKey, body: Struct, version: int = 0) -> Struct:
         rid = self.send(key, body, version)

@@ -175,9 +175,44 @@ class Handlers:
     async def fetch(
         self, req: m.FetchRequest, client: ClientInfo, version: int
     ) -> m.FetchResponse:
-        """Read from every requested partition within the byte budgets."""
-        response, _, _ = self._read_fetch(req)
-        return response
+        """Read from every requested partition, long-polling if asked to.
+
+        If fewer than ``min_bytes`` are available the request waits, up to
+        ``max_wait_ms`` (capped by the broker's ``max_fetch_wait``), for an
+        append to any requested partition, then reads again. Errors and
+        broker shutdown end the wait early.
+        """
+        loop = asyncio.get_running_loop()
+        wait = min(max(req.max_wait_ms, 0) / 1000, self.broker.config.max_fetch_wait)
+        deadline = loop.time() + wait
+        while True:
+            response, total, failed = self._read_fetch(req)
+            remaining = deadline - loop.time()
+            if total >= req.min_bytes or failed or remaining <= 0:
+                return response
+            if not await self._wait_for_data(req, remaining):
+                return response
+
+    async def _wait_for_data(self, req: m.FetchRequest, wait: float) -> bool:
+        """Sleep until an append, the deadline or shutdown; False if done."""
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        watched = []
+        for item in req.topics:
+            for p in item.partitions:
+                part = self.broker.topics.partition(item.name, p.partition)
+                part.watch(waiter)
+                watched.append(part)
+        if not self.broker.watch_shutdown(waiter):
+            return False
+        try:
+            await asyncio.wait_for(waiter, wait)
+        except TimeoutError:
+            return False
+        finally:
+            for part in watched:
+                part.unwatch(waiter)
+            self.broker.unwatch_shutdown(waiter)
+        return True
 
     def _read_fetch(self, req: m.FetchRequest) -> tuple[m.FetchResponse, int, bool]:
         """One pass over the partitions: (response, bytes read, any error).
