@@ -6,8 +6,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
 from collections.abc import AsyncIterator
+
+import pytest
 
 from shardnet.http.agent import HttpClient
 from shardnet.http.message import Handler, Request, Response
@@ -245,3 +248,35 @@ async def test_metrics_count_proxied_requests() -> None:
     )
     assert "gateway_active_requests 0" in text
     assert 'gateway_upstream_response_seconds_count{upstream="echo"} 2' in text
+
+
+async def test_access_log_has_one_line_per_finished_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    toml = "access_log = true\n"
+    async with (
+        upstream_server(echo) as up,
+        running_gateway(toml + upstream_toml("echo", up.port) + ROUTES) as gw,
+        client() as http,
+    ):
+        with caplog.at_level(logging.INFO, logger="shardnet.gateway.access"):
+            response = await http.get(
+                gw.url("/strip/x?q=1"), headers={"X-Request-ID": "abc"}
+            )
+            await response.read()
+            await (await http.get(gw.url("/a%2Fb"))).read()
+    lines = [r.getMessage() for r in caplog.records if r.name.endswith(".access")]
+    assert len(lines) == 2
+    assert re.fullmatch(
+        r'127\.0\.0\.1 "GET /strip/x\?q=1" 200 route=strip upstream=echo '
+        r"\d+\.\dms id=abc",
+        lines[0],
+    )
+    assert lines[1].startswith('127.0.0.1 "GET /a%2Fb" 400 route=- upstream=- ')
+
+
+async def test_access_log_is_off_by_default(caplog: pytest.LogCaptureFixture) -> None:
+    async with proxied() as (gw, http, _):
+        with caplog.at_level(logging.INFO, logger="shardnet.gateway.access"):
+            await (await http.get(gw.url("/strip/x"))).read()
+    assert not [r for r in caplog.records if r.name.endswith(".access")]

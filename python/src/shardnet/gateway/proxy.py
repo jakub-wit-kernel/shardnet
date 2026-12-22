@@ -78,6 +78,7 @@ from .upstream import (
 __all__ = ["GatewayError", "Proxy", "error_response", "server_config"]
 
 log = get_logger("gateway")
+access_log = get_logger("gateway.access")
 
 
 PIPELINE_BUFFER = 1024 * 1024
@@ -182,6 +183,8 @@ class _Scope:
         self.upstream = NO_ROUTE
         self.status = 0
         self.cleanups: list[Callable[[], None]] = []
+        self.request_line: str | None = None
+        """Set when the access log is on; the line is written at finish."""
         self.done = False
         if metrics is not None:
             metrics.active_requests.inc()
@@ -192,10 +195,23 @@ class _Scope:
         self.done = True
         for cleanup in reversed(self.cleanups):
             cleanup()
+        elapsed = self.clock() - self.started
         if self.metrics is not None:
             self.metrics.active_requests.dec()
-            elapsed = self.clock() - self.started
             self.metrics.observe(self.route, self.upstream, self.status, elapsed)
+        if self.request_line is not None:
+            # Written when the response body has been sent, so the time
+            # and status cover the whole exchange, not just the head.
+            access_log.info(
+                '%s "%s" %d route=%s upstream=%s %.1fms id=%s',
+                self.client_ip or "-",
+                self.request_line,
+                self.status,
+                self.route,
+                self.upstream,
+                elapsed * 1000,
+                self.request_id,
+            )
 
 
 class _ClientBody:
@@ -468,6 +484,8 @@ class Proxy:
         state = self._state()
         rid = request_id(request.headers)
         scope = _Scope(self._metrics, self._clock, rid)
+        if state.config.access_log:
+            scope.request_line = f"{request.method} {request.target}"
         response: Response | None = None
         try:
             try:

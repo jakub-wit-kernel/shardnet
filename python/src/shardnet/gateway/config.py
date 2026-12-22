@@ -223,6 +223,8 @@ class GatewayConfig:
     """Pseudonym in the Via header."""
     drain: float = duration_field(10.0)
     """Graceful shutdown budget."""
+    access_log: bool = False
+    """Log one line per request to the ``shardnet.gateway.access`` logger."""
     access: AccessConfig = field(default_factory=AccessConfig)
     rate_limits: list[RateLimitConfig] = field(default_factory=list)
     upstreams: list[UpstreamConfig] = field(default_factory=list)
