@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from shardnet.common.config import build, duration_field, merge, size_field, to_dict
 
-__all__ = ["FsyncPolicy", "TopicConfig"]
+__all__ = ["FsyncPolicy", "GroupConfig", "TopicConfig"]
 
 _DAY = 86400.0
 
@@ -77,3 +77,28 @@ class TopicConfig:
     def to_strings(self) -> dict[str, str]:
         """Settings as the strings the wire protocol carries."""
         return {k: "none" if v is None else str(v) for k, v in to_dict(self).items()}
+
+
+@dataclass(frozen=True)
+class GroupConfig:
+    """Consumer group coordination settings."""
+
+    min_session_timeout: float = duration_field(1.0)
+    max_session_timeout: float = duration_field(300.0)
+    # Hold the first rebalance of an empty group this long so that members
+    # starting together land in one generation instead of several.
+    initial_rebalance_delay: float = duration_field(0.0)
+    max_size: int = 256
+    check_interval: float = duration_field(0.1)
+    offsets_fsync: bool = True
+    offsets_compact_entries: int = 10_000
+
+    def __post_init__(self) -> None:
+        if not 0 < self.min_session_timeout <= self.max_session_timeout:
+            raise ValueError("need 0 < min_session_timeout <= max_session_timeout")
+        if self.max_size < 1:
+            raise ValueError("max_size must be at least 1")
+        if self.check_interval <= 0:
+            raise ValueError("check_interval must be positive")
+        if self.offsets_compact_entries < 1:
+            raise ValueError("offsets_compact_entries must be at least 1")

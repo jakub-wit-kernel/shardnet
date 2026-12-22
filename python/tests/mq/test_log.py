@@ -10,6 +10,8 @@ from shardnet.mq.errors import ErrorCode, MQError
 from shardnet.mq.log import PartitionLog
 from shardnet.mq.records import build_batch, decode_batch, iter_batches
 
+from .helpers import FakeClock
+
 SMALL = TopicConfig(segment_bytes=1024, max_batch_bytes=512, index_interval_bytes=128)
 
 
@@ -141,14 +143,6 @@ def test_delete_removes_directory(tmp_path: Path) -> None:
     plog.append(make_batch(b"a"))
     plog.delete()
     assert not directory.exists()
-
-
-class FakeClock:
-    def __init__(self, now: int = 0) -> None:
-        self.now = now
-
-    def __call__(self) -> int:
-        return self.now
 
 
 def test_rolls_segments_by_age(tmp_path: Path) -> None:
