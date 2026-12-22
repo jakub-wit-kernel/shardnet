@@ -42,6 +42,7 @@ struct handle {
 enum conn_state {
 	CONN_OPEN,	/* normal operation */
 	CONN_CLOSING,	/* close requested: no reads, flush output then close */
+	CONN_FINAL,	/* on_close is running: send/close are rejected */
 	CONN_DEAD,	/* closed; memory parked until the end of this batch */
 };
 
@@ -155,8 +156,14 @@ static void conn_destroy(sn_conn *c, const char *why)
 {
 	struct worker *w = c->w;
 
-	if (c->state == CONN_DEAD)
+	if (c->state == CONN_DEAD || c->state == CONN_FINAL)
 		return;
+	/*
+	 * on_close may call sn_conn_send() or sn_conn_close(). A send can fail
+	 * on a reset socket and would close again from inside on_close, so both
+	 * are rejected while it runs.
+	 */
+	c->state = CONN_FINAL;
 	if (w->s->h.on_close)
 		w->s->h.on_close(c, w->s->ud);
 	sn_debug("conn %llx closed (%s)", (unsigned long long)c->id, why);

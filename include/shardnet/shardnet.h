@@ -42,7 +42,9 @@ typedef struct sn_handlers {
 	/*
 	 * The connection is about to be closed and freed. Optional. This may
 	 * run re-entrantly, inside an sn_conn_send() or sn_conn_close() called
-	 * from on_data; the sn_conn stays valid until on_data returns.
+	 * from on_data; the sn_conn stays valid until on_data returns. While
+	 * on_close runs, sn_conn_send() returns -EPIPE and sn_conn_close() does
+	 * nothing: the connection is already going away.
 	 */
 	void (*on_close)(sn_conn *c, void *ud);
 	/* A UDP datagram arrived on @worker. Required if udp_port is set. */

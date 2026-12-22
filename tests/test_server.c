@@ -23,11 +23,12 @@
 
 /* ---- server-side test handlers --------------------------------------- */
 
-enum mode { MODE_ECHO, MODE_LINE, MODE_QUIT };
+enum mode { MODE_ECHO, MODE_LINE, MODE_QUIT, MODE_REPLY_ON_CLOSE };
 
 struct tctx {
 	enum mode mode;
 	int opens, closes;	/* updated atomically from worker threads */
+	int close_send_rc;	/* MODE_REPLY_ON_CLOSE: sn_conn_send in on_close */
 };
 
 static void h_open(sn_conn *c, void *ud)
@@ -38,8 +39,15 @@ static void h_open(sn_conn *c, void *ud)
 
 static void h_close(sn_conn *c, void *ud)
 {
-	(void)c;
-	__atomic_fetch_add(&((struct tctx *)ud)->closes, 1, __ATOMIC_RELAXED);
+	struct tctx *t = ud;
+
+	if (t->mode == MODE_REPLY_ON_CLOSE) {
+		/* Neither call may re-enter the close path. */
+		__atomic_store_n(&t->close_send_rc, sn_conn_send(c, "bye\n", 4),
+				 __ATOMIC_RELAXED);
+		sn_conn_close(c);
+	}
+	__atomic_fetch_add(&t->closes, 1, __ATOMIC_RELAXED);
 }
 
 static ssize_t h_data(sn_conn *c, const uint8_t *d, size_t len, void *ud)
@@ -48,6 +56,7 @@ static ssize_t h_data(sn_conn *c, const uint8_t *d, size_t len, void *ud)
 
 	switch (t->mode) {
 	case MODE_ECHO:
+	case MODE_REPLY_ON_CLOSE:
 		return sn_conn_send(c, d, len) == 0 ? (ssize_t)len : -1;
 	case MODE_LINE: {
 		/* Reply per complete line; leave a partial line unconsumed. */
@@ -231,7 +240,7 @@ static sn_stats stats_of(sn_server *s)
 
 KT_TEST(echo_small_message)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	char buf[16];
 
@@ -252,7 +261,7 @@ KT_TEST(echo_small_message)
 
 KT_TEST(echo_8mib_with_partial_writes)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 
 	base_config(&cfg, 2);
@@ -302,7 +311,7 @@ static void *client_thread(void *arg)
 KT_TEST(many_concurrent_connections_spread_over_workers)
 {
 	enum { THREADS = 8, PER = 32 };
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	struct client_job jobs[THREADS];
 	pthread_t th[THREADS];
 	sn_config cfg;
@@ -337,7 +346,7 @@ KT_TEST(many_concurrent_connections_spread_over_workers)
 
 KT_TEST(backpressure_pauses_reading_and_bounds_memory)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	int small = 16 * 1024;
 	size_t written = 0;
@@ -400,7 +409,7 @@ KT_TEST(backpressure_pauses_reading_and_bounds_memory)
 
 KT_TEST(idle_timeout_closes_only_idle_connections)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	char buf[8];
 
@@ -426,7 +435,7 @@ KT_TEST(idle_timeout_closes_only_idle_connections)
 
 KT_TEST(connection_limit_rejects_excess)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	char buf[8];
 
@@ -453,7 +462,7 @@ KT_TEST(connection_limit_rejects_excess)
 
 KT_TEST(half_close_flushes_pending_output)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 
 	base_config(&cfg, 1);
@@ -469,7 +478,7 @@ KT_TEST(half_close_flushes_pending_output)
 
 KT_TEST(partial_input_is_buffered_until_consumed)
 {
-	struct tctx t = { MODE_LINE, 0, 0 };
+	struct tctx t = { MODE_LINE, 0, 0, 0 };
 	sn_config cfg;
 	char buf[64];
 	size_t got = 0;
@@ -499,7 +508,7 @@ KT_TEST(partial_input_is_buffered_until_consumed)
 
 KT_TEST(input_limit_closes_connection)
 {
-	struct tctx t = { MODE_LINE, 0, 0 };
+	struct tctx t = { MODE_LINE, 0, 0, 0 };
 	sn_config cfg;
 	char junk[4096];
 
@@ -519,7 +528,7 @@ KT_TEST(input_limit_closes_connection)
 
 KT_TEST(handler_close_sends_reply_first)
 {
-	struct tctx t = { MODE_QUIT, 0, 0 };
+	struct tctx t = { MODE_QUIT, 0, 0, 0 };
 	sn_config cfg;
 	char buf[8];
 
@@ -535,11 +544,34 @@ KT_TEST(handler_close_sends_reply_first)
 	sn_server_destroy(s);
 }
 
+KT_TEST(on_close_cannot_reenter_close)
+{
+	struct tctx t = { MODE_REPLY_ON_CLOSE, 0, 0, 1 };
+	struct linger lg = { 1, 0 };
+	sn_config cfg;
+	char buf[4];
+
+	base_config(&cfg, 1);
+	sn_server *s = start(&cfg, &t);
+	int fd = tcp_connect(sn_server_tcp_port(s));
+
+	KT_EQ(send(fd, "ping", 4, 0), 4);
+	KT_EQ(recv(fd, buf, sizeof(buf), MSG_WAITALL), 4);
+	/* Reset: the server sees an error and closes from inside epoll. */
+	KT_OK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)));
+	close(fd);
+	WAIT_STAT(s, closed, ==, 1);
+	KT_EQ(__atomic_load_n(&t.closes, __ATOMIC_RELAXED), 1);
+	KT_EQ(__atomic_load_n(&t.close_send_rc, __ATOMIC_RELAXED), -EPIPE);
+	KT_EQ(stats_of(s).active, 0);
+	sn_server_destroy(s);
+}
+
 /* ---- shutdown -------------------------------------------------------- */
 
 KT_TEST(graceful_stop_closes_idle_clients_promptly)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	int fds[6];
 
@@ -565,7 +597,7 @@ KT_TEST(graceful_stop_closes_idle_clients_promptly)
 
 KT_TEST(drain_deadline_forces_stuck_connections_closed)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	uint8_t buf[16384] = { 0 };
 	int small = 16 * 1024;
@@ -616,7 +648,7 @@ static int udp_client(int port, struct sockaddr_in *dst)
 
 KT_TEST(udp_echo_roundtrips)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	struct sockaddr_in dst;
 	sn_config cfg;
 	char out[256], in[256];
@@ -647,7 +679,7 @@ KT_TEST(udp_echo_roundtrips)
 
 KT_TEST(udp_oversize_datagram_dropped)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	struct sockaddr_in dst;
 	sn_config cfg;
 	char big[1000] = { 0 }, in[1024];
@@ -689,7 +721,7 @@ KT_TEST(create_rejects_invalid_config)
 
 KT_TEST(port_conflict_reports_error)
 {
-	struct tctx t = { MODE_ECHO, 0, 0 };
+	struct tctx t = { MODE_ECHO, 0, 0, 0 };
 	sn_config cfg;
 	sn_server *s2 = NULL;
 
@@ -722,6 +754,7 @@ static const struct kt_case cases[] = {
 	KT_CASE(partial_input_is_buffered_until_consumed),
 	KT_CASE(input_limit_closes_connection),
 	KT_CASE(handler_close_sends_reply_first),
+	KT_CASE(on_close_cannot_reenter_close),
 	KT_CASE(graceful_stop_closes_idle_clients_promptly),
 	KT_CASE(drain_deadline_forces_stuck_connections_closed),
 	KT_CASE(udp_echo_roundtrips),
