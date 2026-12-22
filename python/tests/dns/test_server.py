@@ -193,11 +193,11 @@ async def test_server_drops_queries_over_the_pending_limit() -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             for _ in range(5):
                 s.sendto(query("www.example.com.").to_wire(), ("127.0.0.1", srv.port))
-        await eventually(lambda: srv.dropped >= 3)
+        await eventually(lambda: srv.stats.dropped >= 3)
     finally:
         gate.set()
         await srv.stop(1)
-    assert srv.dropped == 3
+    assert srv.stats.dropped == 3
 
 
 async def tcp_connect(port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -286,7 +286,7 @@ async def test_tcp_connection_limit() -> None:
         r2, w2 = await tcp_connect(srv.port)
         async with asyncio.timeout(2):
             assert await r2.read() == b""
-        assert srv.dropped == 1
+        assert srv.stats.dropped == 1
         w1.close()
         w2.close()
     finally:
@@ -340,3 +340,23 @@ async def test_udp_and_tcp_share_the_port(server: DnsServer) -> None:
     udp = await udp_exchange(query("www.example.com."), target, 2)
     tcp = await tcp_exchange(query("www.example.com."), target, 2)
     assert udp.answer == tcp.answer
+
+
+async def test_stats_count_queries_rcodes_and_truncation(server: DnsServer) -> None:
+    target = Server("127.0.0.1", server.port)
+    await udp_exchange(query("www.example.com."), target, 2)
+    await udp_exchange(query("nope.example.com."), target, 2)
+    await raw_udp(server.port, query("big.example.com.", RRType.TXT).to_wire())
+    await tcp_exchange(query("www.example.org."), target, 2)
+    stray = query("www.example.com.")
+    stray.flags |= Flag.QR
+    await raw_udp(server.port, stray.to_wire(), query("www.example.com.").to_wire())
+    stats = server.stats.to_dict()
+    assert stats == {
+        "udp_queries": 5,
+        "tcp_queries": 1,
+        "truncated": 1,
+        "unanswered": 1,
+        "dropped": 0,
+        "rcodes": {"NOERROR": 3, "NXDOMAIN": 1, "REFUSED": 1},
+    }

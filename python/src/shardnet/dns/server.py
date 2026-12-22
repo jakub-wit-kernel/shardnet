@@ -19,13 +19,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+from collections import Counter
 from collections.abc import Coroutine
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 from shardnet.common.log import get_logger
 from shardnet.common.netutil import bind_tcp, bind_udp
 
-from .constants import Flag, Opcode, Rcode, RRType
+from .constants import Flag, Opcode, Rcode, RRType, rcode_to_text
 from .errors import WireError
 from .message import HEADER_SIZE, Edns, Message
 
@@ -34,6 +36,7 @@ __all__ = [
     "MIN_UDP_PAYLOAD",
     "DnsServer",
     "QueryHandler",
+    "ServerStats",
     "handle_wire",
 ]
 
@@ -116,6 +119,41 @@ async def _respond(handler: QueryHandler, query: Message) -> Message:
         return response
 
 
+@dataclass
+class ServerStats:
+    """Counters for one server: queries, response codes, drops."""
+
+    udp_queries: int = 0
+    tcp_queries: int = 0
+    truncated: int = 0
+    unanswered: int = 0
+    dropped: int = 0
+    rcodes: Counter[str] = field(default_factory=Counter)
+
+    def record(self, tcp: bool, reply: bytes | None) -> None:
+        if tcp:
+            self.tcp_queries += 1
+        else:
+            self.udp_queries += 1
+        if reply is None:
+            self.unanswered += 1
+            return
+        # The header is enough: rcode in the low bits, TC in the flags.
+        self.rcodes[rcode_to_text(reply[3] & 0xF)] += 1
+        if reply[2] & (Flag.TC >> 8):
+            self.truncated += 1
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "udp_queries": self.udp_queries,
+            "tcp_queries": self.tcp_queries,
+            "truncated": self.truncated,
+            "unanswered": self.unanswered,
+            "dropped": self.dropped,
+            "rcodes": dict(sorted(self.rcodes.items())),
+        }
+
+
 class _UdpProtocol(asyncio.DatagramProtocol):
     def __init__(self, server: DnsServer) -> None:
         self.server = server
@@ -160,10 +198,10 @@ class DnsServer:
         self.max_pending = max_pending
         self.max_connections = max_connections
         self.tcp_idle_timeout = tcp_idle_timeout
-        self.dropped = 0
+        self.stats = ServerStats()
         self._udp: _UdpProtocol | None = None
         self._tcp: asyncio.Server | None = None
-        self._pending: set[asyncio.Task[None]] = set()
+        self._pending: set[asyncio.Task[Any]] = set()
         self._connections: set[asyncio.Task[Any]] = set()
         self._accepting = False
 
@@ -197,7 +235,7 @@ class DnsServer:
         # Each query runs as its own task so a slow upstream lookup does
         # not hold up the rest; the cap keeps a flood from piling up tasks.
         if not self._accepting or len(self._pending) >= self.max_pending:
-            self.dropped += 1
+            self.stats.dropped += 1
             return
         self._track(self._udp_query(data, addr))
 
@@ -210,6 +248,7 @@ class DnsServer:
         reply = await handle_wire(
             self.handler, data, tcp=False, udp_payload=self.udp_payload
         )
+        self.stats.record(False, reply)
         transport = None if self._udp is None else self._udp.transport
         if reply is not None and transport is not None and not transport.is_closing():
             with contextlib.suppress(OSError):
@@ -220,7 +259,7 @@ class DnsServer:
     ) -> None:
         task = asyncio.current_task()
         if not self._accepting or len(self._connections) >= self.max_connections:
-            self.dropped += 1
+            self.stats.dropped += 1
             writer.close()
             return
         if task is not None:
@@ -245,20 +284,14 @@ class DnsServer:
 
     async def _tcp_query(self, data: bytes) -> bytes | None:
         # Run as a tracked task so stop() waits for it like a UDP query.
-        result: list[bytes | None] = []
-
-        async def run() -> None:
-            result.append(
-                await handle_wire(
-                    self.handler, data, tcp=True, udp_payload=self.udp_payload
-                )
-            )
-
-        task = asyncio.ensure_future(run())
+        task = asyncio.ensure_future(
+            handle_wire(self.handler, data, tcp=True, udp_payload=self.udp_payload)
+        )
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
-        await asyncio.shield(task)
-        return result[0]
+        reply = await asyncio.shield(task)
+        self.stats.record(True, reply)
+        return reply
 
     async def stop(self, drain: float = 5.0) -> None:
         """Stop taking queries, let pending ones finish, then close."""
@@ -281,3 +314,4 @@ class DnsServer:
         if self._udp is not None and self._udp.transport is not None:
             self._udp.transport.close()
         self._udp = None
+        log.info("dns stopped: %s", self.stats.to_dict())
