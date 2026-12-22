@@ -34,6 +34,7 @@ class Session:
         deliver: Callable[[Any], None] | None = None,
         close: Callable[[], None] | None = None,
         output_size: Callable[[], int] | None = None,
+        input_size: Callable[[], int] | None = None,
     ) -> None:
         self.engine = engine
         self.id = session_id
@@ -42,6 +43,7 @@ class Session:
         self._deliver = deliver
         self._close = close
         self._output_size = output_size
+        self._input_size = input_size
         self.name = b""
         self.protocol = 2
         self.db_index = 0
@@ -51,6 +53,8 @@ class Session:
         self.last_active_ms = now
         self.last_command = "NULL"
         self.closing = False
+        # True while a blocking command (BLPOP ...) waits for data.
+        self.blocked = False
         # Set by QUIT: close once the pending replies have been written.
         self.close_after_reply = False
         # MULTI state: the queued commands, and whether queueing failed.
@@ -83,6 +87,10 @@ class Session:
     def output_size(self) -> int:
         """Bytes queued for this client but not yet sent."""
         return self._output_size() if self._output_size is not None else 0
+
+    def input_size(self) -> int:
+        """Bytes received but not yet parsed into a command."""
+        return self._input_size() if self._input_size is not None else 0
 
     def deliver(self, reply: Any) -> None:
         """Send an out-of-band reply or push message to the client."""

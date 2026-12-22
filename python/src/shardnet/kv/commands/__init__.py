@@ -7,6 +7,15 @@ Importing this package registers every command in
 
 from __future__ import annotations
 
-from . import connection, hashes, keys, lists, sets, strings, zsets
+from . import client, connection, hashes, keys, lists, sets, strings, zsets
 
-__all__ = ["connection", "hashes", "keys", "lists", "sets", "strings", "zsets"]
+__all__ = [
+    "client",
+    "connection",
+    "hashes",
+    "keys",
+    "lists",
+    "sets",
+    "strings",
+    "zsets",
+]

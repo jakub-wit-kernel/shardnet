@@ -77,7 +77,13 @@ class Connection(asyncio.Protocol):
             deliver=self._deliver,
             close=self.close,
             output_size=transport.get_write_buffer_size,
+            input_size=lambda: self.parser.buffered,
         )
+        if len(self.server.connections) >= self.engine.config.maxclients:
+            self.engine.stats.connections_rejected += 1
+            self._pending.append(b"-ERR max number of clients reached\r\n")
+            self.close()
+            return
         self.server.connections.add(self)
         self._set_limits(authenticated=self.session.authenticated)
 

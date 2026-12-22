@@ -178,12 +178,26 @@ class Engine(KeyspaceEvents):
 
     def cron(self) -> None:
         """Periodic housekeeping; the server calls this ``hz`` times a second."""
+        self._close_idle_clients()
         for db in self.keyspace.dbs:
             # Finish table resizes that no write is driving forward.
             if db.data.is_rehashing:
                 db.data.rehash_for(0.001)
             if db.expires.is_rehashing:
                 db.expires.rehash_for(0.001)
+
+    def _close_idle_clients(self) -> None:
+        timeout_ms = int(self.config.timeout * 1000)
+        if timeout_ms <= 0:
+            return
+        now = self.keyspace.clock.now_ms()
+        for session in list(self.sessions.values()):
+            # Subscribers wait for messages and blocked clients have their
+            # own timeout: neither is idle in the sense of this setting.
+            if session.subscriptions or session.blocked:
+                continue
+            if now - session.last_active_ms > timeout_ms:
+                session.close()
 
     # -- keyspace events ----------------------------------------------------
 
