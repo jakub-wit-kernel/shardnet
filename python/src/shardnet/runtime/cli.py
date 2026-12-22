@@ -5,7 +5,9 @@ Prints ``listening tcp=<port> udp=<port> workers=<n>`` once every worker
 is serving (``-1`` for a disabled protocol), logs a stats line every
 ``--stats-interval`` and once more at exit, and drains gracefully on
 SIGINT or SIGTERM. By default each worker is a forked process; with
-``--in-process`` all workers share one event loop.
+``--in-process`` all workers share one event loop. SIGHUP replaces the
+worker processes one at a time (see :meth:`Supervisor.recycle`); it is
+ignored in-process, where there are none.
 
 Every option can also come from a TOML file (``--config``) or from a
 ``SHARDNET_ECHO_<OPTION>`` environment variable; flags win over the
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import signal
 import sys
 from collections.abc import Sequence
 
@@ -31,7 +34,7 @@ from .server import Server
 from .service import Runtime, RuntimeService
 from .supervisor import Supervisor, WorkerStartError
 
-__all__ = ["build_parser", "main", "serve"]
+__all__ = ["build_parser", "main", "recycle", "serve"]
 
 log = get_logger("echo")
 
@@ -99,6 +102,24 @@ def make_runtime(config: EchoConfig) -> Runtime:
     )
 
 
+async def recycle(supervisor: Supervisor) -> None:
+    """Recycle every worker, logging the outcome instead of raising."""
+    error = None
+    try:
+        await supervisor.recycle()
+    except WorkerStartError as e:
+        error = str(e)
+    except RuntimeError:
+        # Shutting down already; the stop path takes it from here.
+        return
+    if error is not None:
+        # A traceback would add nothing: the cause is in the message.
+        log.error("recycling stopped: %s", error)
+        return
+    pids = ", ".join(str(w.pid) for w in supervisor.workers())
+    log.info("recycled %d workers: %s", supervisor.config.workers, pids)
+
+
 async def serve(config: EchoConfig) -> int:
     """Run the echo service until a signal; returns the exit status."""
     service = RuntimeService(
@@ -118,8 +139,23 @@ async def serve(config: EchoConfig) -> int:
         failed = True
         shutdown.trigger()
 
+    recycles: set[asyncio.Task[None]] = set()
+
+    def on_hangup() -> None:
+        runtime = service.runtime
+        if not isinstance(runtime, Supervisor):
+            log.info("received SIGHUP; no worker processes to recycle")
+            return
+        log.info("received SIGHUP, recycling workers")
+        task = asyncio.ensure_future(recycle(runtime))
+        recycles.add(task)
+        task.add_done_callback(recycles.discard)
+
     def on_ready() -> None:
         nonlocal watcher
+        # Before the listening line, which is what tells scripts that
+        # signals are safe to send.
+        asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, on_hangup)
         print(
             f"listening tcp={service.tcp_port} udp={service.udp_port} "
             f"workers={service.nworkers}",
@@ -136,8 +172,11 @@ async def serve(config: EchoConfig) -> int:
     except (OSError, WorkerStartError) as e:
         error = str(e)
     finally:
+        asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
         if watcher is not None:
             watcher.cancel()
+        for task in recycles:
+            task.cancel()
     if error is not None:
         # The only failures that escape run_service happen while starting.
         log.error("cannot create server: %s", error)

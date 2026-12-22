@@ -193,3 +193,26 @@ async def test_large_echo_through_forked_workers() -> None:
         writer.close()
         proc.signal(signal.SIGTERM)
         assert await proc.wait() == 0
+
+
+async def test_sighup_recycles_the_worker_processes() -> None:
+    async with echo_server("--tcp-port", "0", "--workers", "2") as (proc, tcp, _):
+        assert await echo_once(tcp, b"before") == b"before"
+        proc.signal(signal.SIGHUP)
+        await proc.wait_stderr("recycled 2 workers")
+        assert proc.stderr.count("recycled: pid") == 2
+        assert await echo_once(tcp, b"after") == b"after"
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
+    final = re.findall(r"stats: (active=.*)", proc.stderr)[-1]
+    assert final.startswith("active=0 accepted=2 ")
+
+
+async def test_sighup_is_harmless_in_process() -> None:
+    args = ("--tcp-port", "0", "--workers", "1", "--in-process")
+    async with echo_server(*args) as (proc, tcp, _):
+        proc.signal(signal.SIGHUP)
+        await proc.wait_stderr("no worker processes to recycle")
+        assert await echo_once(tcp, b"still here") == b"still here"
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
