@@ -8,6 +8,7 @@ import pytest
 from shardnet.common.errors import ConfigError
 from shardnet.runtime.config import default_workers
 from shardnet.runtime.echo import EchoConfig, load_config
+from shardnet.runtime.supervisor import RestartPolicy
 
 
 def test_defaults_mirror_snserver() -> None:
@@ -40,6 +41,26 @@ def test_runtime_config_carries_every_limit() -> None:
     assert rt.max_pending_out == 200
     assert rt.read_chunk == 300
     assert rt.udp_max_datagram == 400
+
+
+def test_restart_policy_from_settings() -> None:
+    cfg = load_config(
+        flags={
+            "max_restarts": "2",
+            "restart_window": "30s",
+            "restart_backoff": "250ms",
+            "restart_backoff_max": "2s",
+            "start_timeout": "3s",
+        },
+        environ={},
+    )
+    policy = cfg.restart_policy()
+    assert policy.max_restarts == 2
+    assert policy.window == 30.0
+    assert policy.backoff_initial == 0.25
+    assert policy.backoff_max == 2.0
+    assert cfg.start_timeout == 3.0
+    assert EchoConfig().restart_policy() == RestartPolicy()
 
 
 def test_toml_file_with_top_level_keys(tmp_path: Path) -> None:
@@ -96,6 +117,10 @@ def test_env_accepts_units_and_booleans() -> None:
         ({"max_conns": "0"}, "max_conns_per_worker"),
         ({"tcp_port": "-1", "udp_port": "-1"}, "tcp_port"),
         ({"max_pending_in": "lots"}, "max_pending_in"),
+        ({"start_timeout": "0"}, "start_timeout"),
+        ({"max_restarts": "-1"}, "max_restarts"),
+        ({"restart_window": "0"}, "restart_window"),
+        ({"restart_backoff": "10s", "restart_backoff_max": "1s"}, "restart_backoff"),
     ],
 )
 def test_bad_settings_name_the_key(flags: dict[str, str], key: str) -> None:

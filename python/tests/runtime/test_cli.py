@@ -15,6 +15,9 @@ from pathlib import Path
 import pytest
 
 from shardnet.runtime import cli
+from shardnet.runtime.echo import EchoConfig
+from shardnet.runtime.server import Server
+from shardnet.runtime.supervisor import RestartPolicy, Supervisor
 
 from .netutil import HOST, connect, echo_once, read_until_eof, udp_client
 from .procutil import ServerProcess
@@ -162,6 +165,14 @@ def test_bad_options_exit_with_status_2(capsys: pytest.CaptureFixture[str]) -> N
     assert "workers" in capsys.readouterr().err
     assert cli.main(["--drain", "forever"]) == 2
     assert cli.main(["--config", "/nonexistent.toml"]) == 2
+
+
+def test_make_runtime_passes_the_supervision_settings() -> None:
+    config = EchoConfig(workers=2, max_restarts=1, restart_window=5.0)
+    runtime = cli.make_runtime(config)
+    assert isinstance(runtime, Supervisor)
+    assert runtime.restart_policy == RestartPolicy(max_restarts=1, window=5.0)
+    assert isinstance(cli.make_runtime(EchoConfig(in_process=True)), Server)
 
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:

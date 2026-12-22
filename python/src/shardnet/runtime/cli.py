@@ -72,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
     add("--read-chunk", metavar="SIZE", help="bytes per read (64KiB)")
     add("--udp-max-datagram", metavar="SIZE", help="largest datagram (2048)")
     add("--drain", metavar="DURATION", help="graceful stop deadline (5s)")
+    add("--start-timeout", metavar="DURATION", help="worker start deadline (10s)")
+    add("--max-restarts", metavar="N", help="crashes per worker per window (5)")
+    add("--restart-window", metavar="DURATION", help="crash counting window (60s)")
+    add("--restart-backoff", metavar="DURATION", help="first restart delay (100ms)")
+    add("--restart-backoff-max", metavar="DURATION", help="restart delay cap (5s)")
     add("--stats-interval", metavar="DURATION", help="stats log period, 0 = off")
     add("--metrics-host", metavar="ADDR", help="metrics address (127.0.0.1)")
     add("--metrics-port", metavar="N", help="serve /metrics, 0 = any, -1 = off")
@@ -98,7 +103,12 @@ def make_runtime(config: EchoConfig) -> Runtime:
     if config.in_process:
         return Server(EchoHandler(), runtime_config)
     return Supervisor(
-        EchoHandler(), runtime_config, drain=config.drain, pin_cpus=config.pin_cpus
+        EchoHandler(),
+        runtime_config,
+        drain=config.drain,
+        restart=config.restart_policy(),
+        start_timeout=config.start_timeout,
+        pin_cpus=config.pin_cpus,
     )
 
 
