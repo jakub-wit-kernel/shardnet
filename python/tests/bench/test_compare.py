@@ -7,6 +7,7 @@ import pytest
 
 from shardnet.bench.compare import (
     IMPROVED,
+    NOISE,
     OK,
     REGRESSED,
     UNCHECKED,
@@ -14,6 +15,7 @@ from shardnet.bench.compare import (
     Threshold,
     compare_runs,
     metric_name,
+    parse_min_delta,
     parse_threshold,
 )
 from shardnet.bench.result import RunResult
@@ -152,3 +154,49 @@ def test_reports_are_matched_by_label() -> None:
     assert cmp.missing == ["gone"]
     assert cmp.added == ["fresh"]
     assert [d.run for d in cmp.regressions] == ["b"]
+
+
+def test_small_latency_changes_are_noise_by_default() -> None:
+    # 20 us -> 24 us is +20%, but only 4 us: below the 5 us default.
+    cmp = compare_runs(
+        [run(latency_us=20)], [run(latency_us=24)], [parse_threshold("p50=10%")]
+    )
+    assert next(d for d in cmp.deltas if d.metric == "p50_us").status == NOISE
+    assert not cmp.regressed
+
+
+def test_min_delta_can_be_raised_and_lowered() -> None:
+    base, new = [run(latency_us=100)], [run(latency_us=130)]
+    limits = [parse_threshold("p99=10%")]
+    assert compare_runs(base, new, limits).regressed
+    assert not compare_runs(base, new, limits, {"p99_us": 50}).regressed
+    small = [run(latency_us=24)]
+    assert compare_runs([run(latency_us=20)], small, limits, {"p99_us": 0}).regressed
+
+
+def test_min_delta_applies_to_throughput() -> None:
+    cmp = compare_runs(
+        [run(requests=1000)],
+        [run(requests=900)],
+        [parse_threshold("rps=-5%")],
+        {"rps": 200},
+    )
+    assert next(d for d in cmp.deltas if d.metric == "rps").status == NOISE
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("p99=50us", ("p99_us", 50.0)),
+        ("rps=1000", ("rps", 1000.0)),
+        ("p50=0", ("p50_us", 0.0)),
+    ],
+)
+def test_parse_min_delta(text: str, expected: tuple[str, float]) -> None:
+    assert parse_min_delta(text) == expected
+
+
+@pytest.mark.parametrize("text", ["p99", "p99=5%", "rps=-10", "nope=1"])
+def test_bad_min_delta(text: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_min_delta(text)

@@ -8,6 +8,12 @@ at all. A sign, when given, must point the metric's bad way, so a
 threshold cannot silently guard the wrong direction. Latency limits may
 also be absolute durations (``p99=200us``).
 
+Small absolute changes are noise, not regressions: two loopback runs
+easily differ by a few microseconds, which is a large percentage of a
+20 us median. A minimum absolute delta per metric (5 us for latencies by
+default, ``--min-delta`` to change it) must also be exceeded before a
+change counts either way.
+
 Runs are matched by label (the run name, or the workload description),
 so a matrix report can be compared run by run against a baseline report.
 """
@@ -15,7 +21,7 @@ so a matrix report can be compared run by run against a baseline report.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from shardnet.common.errors import ConfigError
@@ -29,6 +35,7 @@ __all__ = [
     "Threshold",
     "compare_runs",
     "metric_name",
+    "parse_min_delta",
     "parse_threshold",
 ]
 
@@ -45,10 +52,12 @@ _ALIASES = {
 }
 
 DEFAULT_METRICS = ("rps", "p50_us", "p99_us", "p999_us", "errors")
+DEFAULT_MIN_DELTA: dict[str, float] = {m: 5.0 for m in METRICS if m.endswith("_us")}
 
 OK = "ok"
 REGRESSED = "REGRESSED"
 IMPROVED = "improved"
+NOISE = "noise"
 UNCHECKED = "-"
 
 
@@ -129,6 +138,18 @@ def parse_threshold(text: str) -> Threshold:
     return Threshold(metric, abs(value), relative)
 
 
+def parse_min_delta(text: str) -> tuple[str, float]:
+    """Parse ``METRIC=AMOUNT`` (``p99=50us``, ``rps=1000``) for noise."""
+    name, sep, amount = text.partition("=")
+    if not sep:
+        raise ConfigError(text, "expected METRIC=AMOUNT, e.g. p99=20us")
+    metric = metric_name(name)
+    value, relative = _parse_amount(metric, amount)
+    if relative or value < 0:
+        raise ConfigError(text, "a minimum delta is a non-negative absolute amount")
+    return metric, value
+
+
 @dataclass(frozen=True)
 class Delta:
     """One metric of one run, before and after."""
@@ -163,13 +184,19 @@ class Comparison:
         return bool(self.regressions)
 
 
-def _status(threshold: Threshold | None, base: float, new: float) -> str:
+def _status(
+    threshold: Threshold | None, base: float, new: float, min_delta: float
+) -> str:
     if threshold is None:
         return UNCHECKED
-    if threshold.exceeded(base, new):
-        return REGRESSED
+    worse = threshold.exceeded(base, new)
     # The same limit read in the good direction marks a clear improvement.
-    if threshold.exceeded(new, base):
+    better = threshold.exceeded(new, base)
+    if (worse or better) and abs(new - base) <= min_delta:
+        return NOISE
+    if worse:
+        return REGRESSED
+    if better:
         return IMPROVED
     return OK
 
@@ -191,8 +218,13 @@ def compare_runs(
     base: Sequence[RunResult],
     new: Sequence[RunResult],
     thresholds: Sequence[Threshold] = (),
+    min_deltas: Mapping[str, float] | None = None,
 ) -> Comparison:
-    """Every shown metric of every matched run, with its verdict."""
+    """Every shown metric of every matched run, with its verdict.
+
+    ``min_deltas`` overrides :data:`DEFAULT_MIN_DELTA` per metric.
+    """
+    noise = DEFAULT_MIN_DELTA | dict(min_deltas or {})
     limits = {t.metric: t for t in thresholds}
     shown = list(DEFAULT_METRICS) + [m for m in limits if m not in DEFAULT_METRICS]
     pairs, missing, added = _pair_runs(base, new)
@@ -208,7 +240,7 @@ def compare_runs(
                     bm[metric],
                     nm[metric],
                     t,
-                    _status(t, bm[metric], nm[metric]),
+                    _status(t, bm[metric], nm[metric], noise.get(metric, 0.0)),
                 )
             )
     return Comparison(deltas, missing, added)
