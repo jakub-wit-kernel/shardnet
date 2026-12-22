@@ -174,6 +174,10 @@ class ScanTable(Generic[V]):
         """A snapshot of the keys, safe to hold while the table changes."""
         return [k for b in self._buckets() for k in b]
 
+    def values(self) -> list[V]:
+        """A snapshot of the values, safe to hold while the table changes."""
+        return [v for b in self._buckets() for v in b.values()]
+
     def items(self) -> list[tuple[bytes, V]]:
         """A snapshot of the items, safe to hold while the table changes."""
         return [kv for b in self._buckets() for kv in b.items()]
