@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from shardnet.common.config import duration_field
+from shardnet.common.config import duration_field, size_field
 
 __all__ = ["KVConfig"]
 
@@ -29,6 +29,8 @@ class KVConfig:
     maxclients: int = 10000
     # Close clients idle for this long; 0 disables.
     timeout: float = duration_field(0.0)
+    # Largest bulk string a client may send.
+    proto_max_bulk_len: int = size_field(512 * 1024 * 1024)
 
     def __post_init__(self) -> None:
         if not 1 <= self.databases <= 1024:
@@ -39,3 +41,5 @@ class KVConfig:
             raise ValueError("hz must be between 1 and 500")
         if self.maxclients < 1:
             raise ValueError("maxclients must be at least 1")
+        if self.proto_max_bulk_len < 1024 * 1024:
+            raise ValueError("proto_max_bulk_len must be at least 1MiB")

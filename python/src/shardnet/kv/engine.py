@@ -174,6 +174,17 @@ class Engine(KeyspaceEvents):
         for sink in self.propagators:
             sink(db_index, commands)
 
+    # -- housekeeping -------------------------------------------------------
+
+    def cron(self) -> None:
+        """Periodic housekeeping; the server calls this ``hz`` times a second."""
+        for db in self.keyspace.dbs:
+            # Finish table resizes that no write is driving forward.
+            if db.data.is_rehashing:
+                db.data.rehash_for(0.001)
+            if db.expires.is_rehashing:
+                db.expires.rehash_for(0.001)
+
     # -- keyspace events ----------------------------------------------------
 
     def expired(self, db: Database, key: bytes) -> None:
