@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
 import pytest
@@ -189,3 +190,60 @@ async def test_forwarder_behind_a_real_server(upstream: FakeUpstream) -> None:
 def test_attempts_must_be_positive() -> None:
     with pytest.raises(ValueError, match="attempts"):
         Forwarder([Server("127.0.0.1")], attempts=0)
+
+
+async def test_identical_queries_in_flight_are_coalesced() -> None:
+    release = asyncio.Event()
+
+    async def script(rx: Received) -> Reply:
+        await release.wait()
+        return answer(A_RECORD)(rx)
+
+    async with FakeUpstream(script) as up:
+        fwd = Forwarder([up.server])
+        waiters = [
+            asyncio.ensure_future(fwd.resolve(query(name)))
+            for name in ("www.example.com.", "WWW.example.com.", "www.EXAMPLE.com.")
+        ]
+        other = asyncio.ensure_future(fwd.resolve(query(rrtype=RRType.AAAA)))
+        await up.wait_for_queries(2)
+        release.set()
+        replies = await asyncio.gather(*waiters, other)
+    assert len(up.received) == 2  # one per distinct question
+    assert fwd.coalesced == 2
+    assert [len(r.answer) for r in replies[:3]] == [1, 1, 1]
+    # Each client still gets its own ID and spelling of the question.
+    assert [r.questions[0].name.to_text() for r in replies[:3]] == [
+        "www.example.com.",
+        "WWW.example.com.",
+        "www.EXAMPLE.com.",
+    ]
+
+
+async def test_cancelled_waiter_does_not_cancel_the_shared_lookup() -> None:
+    release = asyncio.Event()
+
+    async def script(rx: Received) -> Reply:
+        await release.wait()
+        return answer(A_RECORD)(rx)
+
+    async with FakeUpstream(script) as up:
+        fwd = Forwarder([up.server])
+        quitter = asyncio.ensure_future(fwd.resolve(query()))
+        stayer = asyncio.ensure_future(fwd.resolve(query()))
+        await up.wait_for_queries(1)
+        quitter.cancel()
+        release.set()
+        resp = await stayer
+    assert len(resp.answer) == 1
+    assert quitter.cancelled()
+
+
+async def test_close_cancels_lookups_in_flight() -> None:
+    async with FakeUpstream(lambda rx: None) as up:
+        fwd = Forwarder([up.server], timeout=30, total_timeout=30)
+        waiter = asyncio.ensure_future(fwd.resolve(query()))
+        await up.wait_for_queries(1)
+        await fwd.close()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter

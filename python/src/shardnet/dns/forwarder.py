@@ -8,6 +8,11 @@ REFUSED, NOTIMP or FORMERR is skipped for the next, and the whole list
 is tried up to ``attempts`` times within an overall time limit. If
 nothing works the client gets SERVFAIL, which is not cached.
 
+Identical questions arriving while one is already being looked up
+share that lookup instead of each sending their own upstream query,
+which also blunts birthday attacks that rely on many parallel queries
+for the same name.
+
 Upstream responses are only accepted after :mod:`.transport` has
 checked source address, ID and question.
 """
@@ -23,6 +28,7 @@ from shardnet.common.log import get_logger
 from .cache import Cache, CachedAnswer
 from .constants import Flag, Rcode
 from .message import Edns, Message, Question
+from .name import Name
 from .transport import QueryError, Server, exchange, new_query_id
 from .upstream import UpstreamPool
 
@@ -54,6 +60,8 @@ class Forwarder:
         self.attempts = attempts
         self.total_timeout = total_timeout
         self.upstream_queries = 0
+        self.coalesced = 0
+        self._inflight: dict[tuple[Name, int, int], asyncio.Task[CachedAnswer]] = {}
 
     async def resolve(self, query: Message) -> Message:
         question = query.question
@@ -61,11 +69,43 @@ class Forwarder:
         response.flags |= Flag.RA
         result = self.cache.get(question)
         if result is None:
-            result = await self._fetch(question)
+            result = await self._shared_fetch(question)
         response.rcode = result.rcode
         response.answer = result.answer
         response.authority = result.authority
         return response
+
+    async def _shared_fetch(self, question: Question) -> CachedAnswer:
+        """Join an identical upstream query in flight, or start one.
+
+        The fetch is shielded: a client that gives up (or a server drain
+        cancelling it) must not cancel the lookup the others wait for.
+        """
+        key = (question.name, question.rrtype, question.rrclass)
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._fetch(question))
+            self._inflight[key] = task
+            task.add_done_callback(lambda done: self._forget(key, done))
+        else:
+            self.coalesced += 1
+        return await asyncio.shield(task)
+
+    def _forget(
+        self, key: tuple[Name, int, int], task: asyncio.Task[CachedAnswer]
+    ) -> None:
+        if self._inflight.get(key) is task:
+            del self._inflight[key]
+        if not task.cancelled():
+            task.exception()  # mark retrieved: waiters may all have gone
+
+    async def close(self) -> None:
+        """Cancel upstream lookups still in flight (at shutdown)."""
+        tasks = list(self._inflight.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def _fetch(self, question: Question) -> CachedAnswer:
         deadline = Deadline(self.total_timeout)
