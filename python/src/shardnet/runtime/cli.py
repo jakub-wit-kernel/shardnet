@@ -56,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         const=True,
         help="run all workers on one event loop instead of forking",
     )
+    add(
+        "--pin-cpus",
+        action="store_const",
+        const=True,
+        help="pin each worker process to its own CPU",
+    )
     add("--max-conns", metavar="N", help="connections per worker (10000)")
     add("--idle", metavar="DURATION", help="idle timeout, 0 = off (0)")
     add("--max-pending-in", metavar="SIZE", help="unconsumed input limit (1MiB)")
@@ -88,7 +94,9 @@ def make_runtime(config: EchoConfig) -> Runtime:
     runtime_config = config.runtime_config()
     if config.in_process:
         return Server(EchoHandler(), runtime_config)
-    return Supervisor(EchoHandler(), runtime_config, drain=config.drain)
+    return Supervisor(
+        EchoHandler(), runtime_config, drain=config.drain, pin_cpus=config.pin_cpus
+    )
 
 
 async def serve(config: EchoConfig) -> int:

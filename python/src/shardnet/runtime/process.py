@@ -34,7 +34,7 @@ from .control import ControlChannel
 from .handler import HandlerSpec, resolve_handler
 from .worker import Worker
 
-__all__ = ["reset_after_fork", "run_worker_process", "serve_worker"]
+__all__ = ["pin_to_cpu", "reset_after_fork", "run_worker_process", "serve_worker"]
 
 log = get_logger("runtime")
 
@@ -65,6 +65,24 @@ def reset_after_fork(inherited: Iterable[socket.socket | int] = ()) -> None:
             fd = item if isinstance(item, int) else item.detach()
             if fd >= 0:
                 os.close(fd)
+
+
+def pin_to_cpu(index: int) -> int | None:
+    """Restrict this process to one of the CPUs it may use; returns it.
+
+    Worker ``i`` gets the ``i``-th allowed CPU (wrapping around), so with
+    one worker per CPU each shard keeps its core, its caches and its
+    connections' data to itself. Returns None where affinity is
+    unsupported.
+    """
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+        cpu = allowed[index % len(allowed)]
+        os.sched_setaffinity(0, {cpu})
+    except (AttributeError, OSError) as e:
+        log.warning("cannot pin worker %d to a CPU: %s", index, e)
+        return None
+    return cpu
 
 
 def run_worker_process(

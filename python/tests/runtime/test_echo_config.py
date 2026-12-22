@@ -74,11 +74,13 @@ def test_env_accepts_units_and_booleans() -> None:
     env = {
         "SHARDNET_ECHO_DRAIN": "250ms",
         "SHARDNET_ECHO_IN_PROCESS": "yes",
+        "SHARDNET_ECHO_PIN_CPUS": "1",
         "SHARDNET_ECHO_LOG_FORMAT": "json",
     }
     cfg = load_config(environ=env)
     assert cfg.drain == 0.25
     assert cfg.in_process
+    assert cfg.pin_cpus
     assert cfg.log_format == "json"
 
 

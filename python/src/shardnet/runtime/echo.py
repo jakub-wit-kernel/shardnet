@@ -67,6 +67,8 @@ class EchoConfig:
     """Worker count; 0 means one per CPU."""
     in_process: bool = False
     """Run every worker on one event loop instead of forking processes."""
+    pin_cpus: bool = False
+    """Pin each worker process to its own CPU."""
     max_conns: int = 10000
     """Connections per worker."""
     idle: float = duration_field(0.0)

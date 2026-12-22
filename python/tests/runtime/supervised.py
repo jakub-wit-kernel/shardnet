@@ -2,7 +2,8 @@
 """A supervised echo server for the multi-process tests; run as a script.
 
 Besides echoing, workers obey a few test commands sent as a whole TCP
-read: ``pid`` answers with the worker's pid, ``crash`` exits the worker
+read: ``pid`` answers with the worker's pid, ``cpus`` with its pid and
+the CPUs it may run on (``pid:cpu,cpu``), ``crash`` exits the worker
 process with status 3, ``hang`` blocks its loop for good (so it ignores
 stop requests), and ``blast`` queues 4 MiB of output.
 
@@ -39,6 +40,9 @@ class TestHandler(EchoHandler):
         cmd = bytes(data)
         if cmd == b"pid":
             conn.send(str(os.getpid()).encode())
+        elif cmd == b"cpus":
+            cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))))
+            conn.send(f"{os.getpid()}:{cpus}".encode())
         elif cmd == b"crash":
             os._exit(3)
         elif cmd == b"hang":
@@ -64,6 +68,7 @@ async def main(args: argparse.Namespace) -> int:
         ),
         kill_grace=args.kill_grace,
         report_interval=0.05,
+        pin_cpus=args.pin_cpus,
     )
     stop = ShutdownSignal()
     failed = False
@@ -96,4 +101,5 @@ if __name__ == "__main__":
     parser.add_argument("--kill-grace", type=float, default=1.0)
     parser.add_argument("--max-restarts", type=int, default=5)
     parser.add_argument("--log-level", default="info")
+    parser.add_argument("--pin-cpus", action="store_true")
     sys.exit(asyncio.run(main(parser.parse_args())))

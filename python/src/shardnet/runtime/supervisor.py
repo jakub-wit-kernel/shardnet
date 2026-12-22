@@ -19,6 +19,7 @@ The supervisor:
   slot up once it crashes more than ``max_restarts`` times within
   ``window`` seconds (a crash loop); when every slot has given up,
   :meth:`Supervisor.wait_failed` returns;
+- optionally pins worker ``i`` to the ``i``-th allowed CPU;
 - stops gracefully: every worker drains for ``drain`` seconds and then
   force-closes its connections itself; a worker still alive
   ``kill_grace`` seconds after that is killed.
@@ -46,7 +47,7 @@ from shardnet.common.log import get_logger
 from .config import RuntimeConfig
 from .control import ControlChannel
 from .handler import HandlerSpec
-from .process import reset_after_fork, run_worker_process
+from .process import pin_to_cpu, reset_after_fork, run_worker_process
 from .stats import Stats, WorkerReport, aggregate
 
 __all__ = ["RestartPolicy", "Supervisor", "WorkerInfo", "WorkerStartError"]
@@ -143,6 +144,7 @@ class Supervisor:
         start_timeout: float = 10.0,
         kill_grace: float = 2.0,
         report_interval: float = 1.0,
+        pin_cpus: bool = False,
     ) -> None:
         self.config = config
         self.restart_policy = restart if restart is not None else RestartPolicy()
@@ -151,6 +153,7 @@ class Supervisor:
         self._start_timeout = start_timeout
         self._kill_grace = kill_grace
         self._report_interval = report_interval
+        self._pin_cpus = pin_cpus
         self._slots: list[_Slot] = []
         self._ports: tuple[int | None, int | None] = (None, None)
         self._close_in_child: list[socket.socket | int] = []
@@ -285,6 +288,8 @@ class Supervisor:
             code = 1
             try:
                 reset_after_fork(inherited)
+                if self._pin_cpus:
+                    pin_to_cpu(slot.index)
                 code = run_worker_process(
                     slot.index,
                     self._handler,

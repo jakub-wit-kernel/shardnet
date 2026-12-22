@@ -281,3 +281,28 @@ async def test_unsolicited_reports_update_the_last_known_stats() -> None:
     sup._dispatch(slot, {"op": "stats", "seq": "x", "stats": {"accepted": 5}})
     sup._dispatch(slot, {"op": "mystery"})
     assert slot.last.stats.accepted == 5
+
+
+async def test_pinned_workers_each_get_one_cpu() -> None:
+    allowed = sorted(os.sched_getaffinity(0))
+    async with supervised("--workers", "2", "--pin-cpus") as (proc, ready):
+        port = ready["tcp_port"]
+        seen: dict[int, str] = {}
+        for _ in range(40):
+            pid, _, cpus = (await ask(port, b"cpus")).decode().partition(":")
+            seen[int(pid)] = cpus
+        assert all("," not in cpus for cpus in seen.values())
+        assert {int(c) for c in seen.values()} <= set(allowed)
+        if len(allowed) >= 2 and len(seen) == 2:
+            assert len(set(seen.values())) == 2
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
+
+
+async def test_unpinned_workers_keep_every_cpu() -> None:
+    allowed = ",".join(map(str, sorted(os.sched_getaffinity(0))))
+    async with supervised("--workers", "1") as (proc, ready):
+        reply = (await ask(ready["tcp_port"], b"cpus")).decode()
+        assert reply.partition(":")[2] == allowed
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
