@@ -215,6 +215,8 @@ class HttpConnection(asyncio.Protocol):
                 return None
             if event is not Pending.NEED_DATA:
                 raise RuntimeError(f"unexpected parser event {event!r}")
+            if self._server.draining and self._parser.idle:
+                return None
             if head_deadline is None and not self._parser.idle:
                 head_deadline = loop.time() + self._config.header_timeout
             deadline = idle_deadline if head_deadline is None else head_deadline
@@ -264,6 +266,7 @@ class HttpConnection(asyncio.Protocol):
         response = await self._call_handler(request)
         limit = self._config.max_requests
         keep_alive = head.keep_alive and self._body_error is None
+        keep_alive = keep_alive and not self._server.draining
         if limit and self.requests >= limit:
             keep_alive = False
         keep_alive = await self._write_response(request, response, keep_alive)
@@ -393,6 +396,14 @@ class HttpConnection(asyncio.Protocol):
             self._write(encode_response_head(error.status, headers) + response.body)
             await self._drain()
 
+    def begin_drain(self) -> None:
+        """Server is stopping: finish the request in flight, then close.
+
+        An idle keep-alive connection closes right away; a busy one sends
+        ``Connection: close`` with its current response.
+        """
+        self._wakeup.set()
+
     def _close(self) -> None:
         if self._transport is not None and not self._transport.is_closing():
             self._transport.close()
@@ -440,6 +451,7 @@ class HttpServer:
         self._port = port
         self._sock = sock
         self._server: asyncio.Server | None = None
+        self.draining = False
 
     @property
     def port(self) -> int:
@@ -455,11 +467,28 @@ class HttpServer:
         self._server = await loop.create_server(lambda: HttpConnection(self), sock=sock)
 
     async def stop(self, drain: float = 5.0) -> None:
-        """Stop accepting and close every connection."""
+        """Stop accepting, let in-flight requests finish, then close.
+
+        Requests still running after ``drain`` seconds are cancelled and
+        their connections reset.
+        """
         if self._server is None:
             return
+        self.draining = True
         self._server.close()
-        for conn in list(self.connections):
-            conn._abort()
+        conns = list(self.connections)
+        for conn in conns:
+            conn.begin_drain()
+        pending = [conn.closed for conn in conns if not conn.closed.done()]
+        if pending:
+            _, late = await asyncio.wait(pending, timeout=max(drain, 0.0))
+            if late:
+                log.warning("drain timed out, resetting %d connection(s)", len(late))
+            for conn in conns:
+                if not conn.closed.done():
+                    conn._abort()
+            if late:
+                await asyncio.wait(late, timeout=1.0)
         await self._server.wait_closed()
         self._server = None
+        self.draining = False
