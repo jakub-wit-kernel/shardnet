@@ -13,6 +13,19 @@ Three offsets describe the log:
 - ``log_end_offset``: the offset the next appended record will get.
 - ``high_watermark``: records below it are visible to consumers.
 
+The fsync policy decides when the high watermark moves. With ``always``
+it trails the log end offset until :meth:`PartitionLog.flush` has made
+the data durable, so consumers never see a record that a power loss
+could take back. With ``interval`` and ``never`` it follows the log end
+offset at once; ``interval`` flushes on a timer (see :meth:`flush_due`)
+and ``never`` leaves write-back to the operating system, flushing only
+on a clean close.
+
+The log itself is synchronous and not thread-safe. Its owner serializes
+appends, flushes, retention and closing; :meth:`flush` may then run in a
+worker thread while the event loop keeps serving reads, which only use
+``pread`` below the high watermark.
+
 Opening a log recovers its active segment (see :mod:`.segment`), because
 that is the only segment a crash can have left half-written.
 """
@@ -27,7 +40,7 @@ from pathlib import Path
 from shardnet.common.log import get_logger
 
 from .clock import Clock, wall_ms
-from .config import TopicConfig
+from .config import FsyncPolicy, TopicConfig
 from .errors import ErrorCode, MQError
 from .records import read_header, verify_crc, with_base_offset
 from .segment import Segment
@@ -60,6 +73,8 @@ class PartitionLog:
         self.segments = segments
         self.clock = clock
         self.high_watermark = self.log_end_offset
+        self.flushed_offset = self.log_end_offset
+        self._last_flush = clock()
         # Segment age counts on the broker's clock from the first append
         # (or from opening, for data found on disk), not from record
         # timestamps, so a producer with a skewed clock cannot force a
@@ -136,7 +151,8 @@ class PartitionLog:
         self.active.append(
             with_base_offset(batch, base), replace(header, base_offset=base)
         )
-        self.high_watermark = self.log_end_offset
+        if self.config.fsync is not FsyncPolicy.ALWAYS:
+            self.high_watermark = self.log_end_offset
         return AppendResult(base, base + header.last_offset_delta)
 
     def _should_roll(self, incoming: int) -> bool:
@@ -187,8 +203,10 @@ class PartitionLog:
 
     def roll(self) -> Segment:
         """Start a new active segment at the log end offset."""
-        previous = self.active
-        previous.flush()
+        if self.config.fsync is not FsyncPolicy.NEVER:
+            # Only the active segment is CRC-checked on recovery, so a
+            # segment must be durable before it stops being active.
+            self.active.flush()
         seg = Segment.open(
             self.directory,
             self.log_end_offset,
@@ -224,9 +242,32 @@ class PartitionLog:
                 return data
         return b""
 
-    def flush(self) -> None:
+    @property
+    def dirty(self) -> bool:
+        """Whether some appended data has not been flushed yet."""
+        return self.flushed_offset < self.log_end_offset
+
+    def flush(self) -> int:
+        """fsync every segment; return the offset now durable.
+
+        Under the ``always`` policy this also advances the high watermark.
+        """
+        target = self.log_end_offset
         for seg in self.segments:
             seg.flush()
+        self.flushed_offset = target
+        self._last_flush = self.clock()
+        if self.config.fsync is FsyncPolicy.ALWAYS:
+            self.high_watermark = max(self.high_watermark, target)
+        return target
+
+    def flush_due(self) -> bool:
+        """Whether the ``interval`` policy wants a flush now."""
+        return (
+            self.config.fsync is FsyncPolicy.INTERVAL
+            and self.dirty
+            and self.clock() - self._last_flush >= self.config.fsync_interval_ms
+        )
 
     def close(self) -> None:
         """Flush and close every segment."""

@@ -226,3 +226,57 @@ def test_retention_survives_reopen(tmp_path: Path) -> None:
     assert again.log_start_offset == start
     assert again.log_end_offset == 40
     again.close()
+
+
+def test_always_policy_holds_high_watermark_until_flush(tmp_path: Path) -> None:
+    cfg = SMALL.with_overrides({"fsync": "always"})
+    plog = PartitionLog.open(tmp_path, cfg)
+    plog.append(make_batch(b"a", b"b"))
+    assert plog.log_end_offset == 2
+    assert plog.high_watermark == 0
+    assert plog.read(0, 100) == b""
+    assert plog.dirty
+    assert plog.flush() == 2
+    assert plog.high_watermark == 2
+    assert not plog.dirty
+    assert all_values(plog) == [(0, b"a"), (1, b"b")]
+    plog.close()
+
+
+@pytest.mark.parametrize("policy", ["interval", "never"])
+def test_lazy_policies_expose_data_immediately(tmp_path: Path, policy: str) -> None:
+    plog = PartitionLog.open(tmp_path, SMALL.with_overrides({"fsync": policy}))
+    plog.append(make_batch(b"a"))
+    assert plog.high_watermark == 1
+    assert plog.dirty
+    plog.close()
+
+
+def test_interval_policy_reports_when_a_flush_is_due(tmp_path: Path) -> None:
+    clock = FakeClock(0)
+    cfg = SMALL.with_overrides({"fsync": "interval", "fsync_interval": "100ms"})
+    plog = PartitionLog.open(tmp_path, cfg, clock=clock)
+    assert not plog.flush_due()
+    plog.append(make_batch(b"a"))
+    clock.now = 99
+    assert not plog.flush_due()
+    clock.now = 100
+    assert plog.flush_due()
+    plog.flush()
+    assert not plog.flush_due()
+    never = PartitionLog.open(tmp_path / "n", SMALL.with_overrides({"fsync": "never"}))
+    never.append(make_batch(b"a"))
+    clock.now = 10**6
+    assert not never.flush_due()
+    never.close()
+    plog.close()
+
+
+def test_close_flushes_so_reopen_sees_everything(tmp_path: Path) -> None:
+    cfg = SMALL.with_overrides({"fsync": "always"})
+    plog = PartitionLog.open(tmp_path, cfg)
+    plog.append(make_batch(b"a"))
+    plog.close()
+    again = PartitionLog.open(tmp_path, cfg)
+    assert again.high_watermark == again.log_end_offset == 1
+    again.close()
