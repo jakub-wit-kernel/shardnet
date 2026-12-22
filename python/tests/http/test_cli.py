@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import signal
 import sys
 from collections.abc import AsyncIterator
@@ -170,3 +172,74 @@ def test_bad_option_values_are_rejected(capsys: pytest.CaptureFixture[str]) -> N
     with pytest.raises(SystemExit):
         main([])
     assert "usage: shardnet http" in capsys.readouterr().err
+
+
+async def healthz_pid(port: int) -> int:
+    """Ask /healthz on a fresh connection which process answered."""
+    async with open_client(port) as raw:
+        response = await raw.request(
+            b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+    assert response.status == 200
+    pid: int = json.loads(response.body)["pid"]
+    return pid
+
+
+def process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def test_workers_share_the_port_and_stop_together() -> None:
+    async with serve_process("--workers", "3") as proc:
+        pids: set[int] = set()
+        # SO_REUSEPORT hashes each new connection to a worker; a few
+        # dozen connections reach more than one of three workers.
+        for _ in range(200):
+            pids.add(await healthz_pid(proc.port))
+            if len(pids) == 3:
+                break
+        assert len(pids) >= 2
+        assert await proc.terminate() == 0
+        log = await proc.stderr()
+    assert not any(process_exists(pid) for pid in pids)
+    assert "[w1]" in log
+    assert "[w2]" in log
+
+
+async def test_worker_drains_when_the_supervisor_pipe_closes() -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "shardnet",
+        "http",
+        "serve",
+        "--port",
+        "0",
+        "--worker-tag",
+        "w7",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdin is not None
+        line = await asyncio.wait_for(process.stdout.readline(), START_TIMEOUT)
+        port = int(line.decode().strip().removeprefix("listening http="))
+        assert await healthz_pid(port) == process.pid
+        process.stdin.close()
+        assert await asyncio.wait_for(process.wait(), START_TIMEOUT) == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+def test_worker_count_must_be_positive(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["serve", "--workers", "0"])
+    assert "must be at least 1" in capsys.readouterr().err
