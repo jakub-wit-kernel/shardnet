@@ -255,12 +255,12 @@ from shardnet.kv.client import KVClient
 
 async with await KVClient.connect("127.0.0.1", 6380, protocol=3) as kv:
     await kv.execute("SET", "k", "v", "EX", 60)
-    value = await kv.execute("GET", "k")             # b"v"
+    value = await kv.execute("GET", "k")  # b"v"
     replies = await kv.pipeline().add("INCR", "n").add("GET", "n").execute()
 
-    async with await kv.pubsub() as ps:              # its own connection
+    async with await kv.pubsub() as ps:  # its own connection
         await ps.subscribe("news")
-        async for message in ps:                     # Message(channel, data, pattern)
+        async for message in ps:  # Message(channel, data, pattern)
             print(message.data)
 ```
 
