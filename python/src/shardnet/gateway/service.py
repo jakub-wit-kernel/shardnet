@@ -17,6 +17,8 @@ they started with, health and limiter state carries over for what did
 not change, and a config that fails to load or validate leaves the
 running one untouched. Listener addresses cannot change without a
 restart; their timeouts and limits apply to new client connections.
+With ``reload_on_sighup`` the service reloads on SIGHUP, the usual
+contract for long-running daemons.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import signal
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -68,10 +71,15 @@ class GatewayService:
         config: GatewayConfig,
         *,
         config_path: str | os.PathLike[str] | None = None,
+        reload_on_sighup: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
         self.config_path = config_path
+        self.reload_on_sighup = reload_on_sighup
+        self._sighup = False
+        # Strong references: the loop keeps only weak ones to tasks.
+        self._reloads: set[asyncio.Task[ReloadResult]] = set()
         self._reload_lock = asyncio.Lock()
         self.metrics = GatewayMetrics()
         self._state = self._build(config, generation=1)
@@ -123,13 +131,35 @@ class GatewayService:
             raise
         self._checker = HealthChecker(self._state, clock=self._clock)
         self._checker.start()
-        self._housekeeping = asyncio.get_running_loop().create_task(self._sweep())
+        loop = asyncio.get_running_loop()
+        self._housekeeping = loop.create_task(self._sweep())
+        if self.reload_on_sighup:
+            try:
+                loop.add_signal_handler(signal.SIGHUP, self._on_sighup)
+                self._sighup = True
+            except (NotImplementedError, RuntimeError, ValueError, AttributeError):
+                # Not the main thread or no SIGHUP on this platform; the
+                # admin API's /reload still works.
+                log.warning("SIGHUP reload is not available here")
         log.info(
             "gateway listening on %s",
             ", ".join(str(port) for port in self.ports),
         )
 
+    def _on_sighup(self) -> None:
+        log.info("received SIGHUP, reloading %s", self.config_path)
+        task = asyncio.get_running_loop().create_task(self.reload())
+        self._reloads.add(task)
+        task.add_done_callback(self._reloads.discard)
+
     async def stop(self, drain: float) -> None:
+        if self._sighup:
+            asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
+            self._sighup = False
+        for task in list(self._reloads):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         await asyncio.gather(*(server.stop(drain) for server in self.listeners))
         if self._checker is not None:
             await self._checker.stop()

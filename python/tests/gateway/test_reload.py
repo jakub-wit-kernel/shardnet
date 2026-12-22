@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import signal
 import tomllib
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -13,7 +15,7 @@ from shardnet.gateway.config import load_config, parse_config
 from shardnet.gateway.service import GatewayService
 from shardnet.http.message import Request, Response
 
-from .helpers import TIMEOUT, client, upstream_server, upstream_toml
+from .helpers import TIMEOUT, client, upstream_server, upstream_toml, wait_for
 
 
 def config_text(port: int, extra: str = "", listener: str = "") -> str:
@@ -179,3 +181,26 @@ async def test_reload_applies_listener_settings_but_not_addresses(
         assert (await svc.reload()).ok
         assert svc.ports == [port]
         assert svc.listeners[0].config.max_requests == 2
+
+
+async def test_sighup_reloads_the_config_file(tmp_path: Path) -> None:
+    async def hello(request: Request) -> Response:
+        return Response(b"hello")
+
+    path = tmp_path / "gateway.toml"
+    write(path, config_text(1))
+    service = GatewayService(load_config(path), config_path=path, reload_on_sighup=True)
+    await service.start()
+    try:
+        async with upstream_server(hello) as up, client() as http:
+            write(path, config_text(up.port))
+            os.kill(os.getpid(), signal.SIGHUP)
+            await wait_for(lambda: service.current().generation == 2)
+            response = await http.get(f"http://127.0.0.1:{service.ports[0]}/")
+            assert await response.read() == b"hello"
+    finally:
+        await service.stop(1.0)
+    # The handler is gone again: SIGHUP's default action would end the
+    # test run, so check the loop's own record instead of sending one.
+    loop = asyncio.get_running_loop()
+    assert not loop.remove_signal_handler(signal.SIGHUP)
