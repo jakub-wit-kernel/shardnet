@@ -16,6 +16,10 @@ checked against :class:`Limits` before it is buffered.
 Validation is strict on purpose (RFC 9112): CRLF line endings only, no
 whitespace before the colon of a field, no obsolete line folding, no
 control characters in names or values.
+
+:class:`RequestParser` and :class:`ResponseParser` share the line,
+header and body machinery and differ only in the start line and in how
+the head decides the body framing.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from __future__ import annotations
 import enum
 import re
 from dataclasses import dataclass, field
+from typing import Generic, TypeVar
 
 from .errors import (
     BodyTooLargeError,
@@ -43,6 +48,8 @@ __all__ = [
     "Pending",
     "RequestHead",
     "RequestParser",
+    "ResponseHead",
+    "ResponseParser",
 ]
 
 _TOKEN = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -52,6 +59,7 @@ _VERSION = re.compile(rb"HTTP/([0-9])\.([0-9])")
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
 _ABSOLUTE = re.compile(rb"[A-Za-z][A-Za-z0-9+.\-]*://.*")
 _AUTHORITY = re.compile(rb"[^/?#@]+:[0-9]{1,5}")
+_STATUS = re.compile(rb"[1-9][0-9][0-9]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +96,27 @@ class RequestHead:
 
 
 @dataclass(slots=True)
+class ResponseHead:
+    """The status line and header fields of one response.
+
+    Interim (1xx) responses are reported as heads of their own, followed
+    by the head of the final response.
+    """
+
+    status: int
+    reason: str
+    version: tuple[int, int]
+    headers: Headers
+    keep_alive: bool = True
+    content_length: int | None = None
+    chunked: bool = False
+
+    @property
+    def informational(self) -> bool:
+        return 100 <= self.status < 200
+
+
+@dataclass(slots=True)
 class Data:
     """A piece of message body, in arrival order."""
 
@@ -106,7 +135,8 @@ class ConnectionClosed:
     """The peer closed its side cleanly, between two messages."""
 
 
-Event = RequestHead | Data | EndOfMessage | ConnectionClosed
+Event = RequestHead | ResponseHead | Data | EndOfMessage | ConnectionClosed
+H = TypeVar("H", RequestHead, ResponseHead)
 
 
 class Pending(enum.Enum):
@@ -122,6 +152,7 @@ class _State(enum.Enum):
     START = enum.auto()
     HEADERS = enum.auto()
     BODY = enum.auto()
+    UNTIL_CLOSE = enum.auto()
     CHUNK_SIZE = enum.auto()
     CHUNK_DATA = enum.auto()
     CHUNK_END = enum.auto()
@@ -129,8 +160,10 @@ class _State(enum.Enum):
     DONE = enum.auto()
 
 
-class RequestParser:
-    """Turns the bytes of a client's stream into request events."""
+class _MessageParser(Generic[H]):
+    """State machine shared by the request and response parsers."""
+
+    _start_line_error: type[ParseError] = ParseError
 
     def __init__(self, limits: Limits | None = None) -> None:
         self.limits = limits or Limits()
@@ -141,6 +174,8 @@ class RequestParser:
         self._state = _State.START
         self._method = ""
         self._target = ""
+        self._status = 0
+        self._reason = ""
         self._version = (1, 1)
         self._headers = Headers()
         self._trailers = Headers()
@@ -176,25 +211,28 @@ class RequestParser:
         self._scan = 0
         return data
 
-    def next_event(self) -> Event | Pending:
+    def next_event(self) -> H | Data | EndOfMessage | ConnectionClosed | Pending:
         """The next event, or a :class:`Pending` marker. Raises ParseError."""
         event = self._next_event()
         if event is Pending.NEED_DATA and self._eof:
+            if self._state is _State.UNTIL_CLOSE:
+                self._state = _State.DONE
+                return EndOfMessage()
             if self._state is _State.START and not self._buf:
                 self._state = _State.DONE
                 self.keep_alive = False
                 return ConnectionClosed()
-            raise ParseError("connection closed in the middle of a request")
+            raise ParseError("connection closed in the middle of a message")
         return event
 
-    def _next_event(self) -> Event | Pending:
+    def _next_event(self) -> H | Data | EndOfMessage | Pending:
         while True:
             state = self._state
             if state is _State.START:
-                line = self._line(self.limits.max_line, UriTooLongError)
+                line = self._line(self.limits.max_line, self._start_line_error)
                 if line is None:
                     return Pending.NEED_DATA
-                # RFC 9112 2.2: ignore empty lines before the request line.
+                # RFC 9112 2.2: ignore empty lines before the start line.
                 if line:
                     self._start_line(line)
             elif state is _State.HEADERS:
@@ -204,7 +242,9 @@ class RequestParser:
                 if line:
                     self._header_line(line, self._headers)
                     continue
-                return self._finish_head()
+                head = self._finish_head()
+                self._head_bytes = 0
+                return head
             elif state is _State.CHUNK_SIZE:
                 line = self._line(self.limits.max_chunk_line, ParseError)
                 if line is None:
@@ -240,6 +280,12 @@ class RequestParser:
                 if not self._buf:
                     return Pending.NEED_DATA
                 return Data(self._take(self._remaining))
+            elif state is _State.UNTIL_CLOSE:
+                if not self._buf:
+                    return Pending.NEED_DATA
+                self._body_bytes += len(self._buf)
+                self._check_body_size(self._body_bytes)
+                return Data(self._take(len(self._buf)))
             else:
                 return Pending.PAUSED
 
@@ -288,19 +334,10 @@ class RequestParser:
         return chunk
 
     def _start_line(self, line: bytes) -> None:
-        parts = line.split(b" ")
-        if len(parts) != 3:
-            raise ParseError("malformed request line")
-        method, target, version = parts
-        if not _TOKEN.fullmatch(method):
-            raise ParseError("invalid method")
-        if not _TARGET.fullmatch(target):
-            raise ParseError("invalid request target")
-        _check_target_form(method, target)
-        self._method = method.decode("ascii")
-        self._target = target.decode("ascii")
-        self._version = _parse_version(version)
-        self._state = _State.HEADERS
+        raise NotImplementedError
+
+    def _finish_head(self) -> H:
+        raise NotImplementedError
 
     def _header_line(self, line: bytes, into: Headers) -> None:
         if line[0] in b" \t":
@@ -314,6 +351,47 @@ class RequestParser:
         if len(into) >= self.limits.max_headers:
             raise HeadersTooLargeError("too many header fields")
         into.add(name.decode("ascii"), value.decode("latin-1"))
+
+    def _fixed_length(self, length: int) -> None:
+        self._remaining = length
+        self._check_body_size(length)
+        self._state = _State.BODY
+
+    def _check_body_size(self, size: int) -> None:
+        limit = self.limits.max_body
+        if limit is not None and size > limit:
+            raise BodyTooLargeError(f"body exceeds {limit} bytes")
+
+    def _chunk_size_line(self, line: bytes) -> None:
+        size, _, extension = line.partition(b";")
+        size = size.rstrip(b" \t")
+        if not _CHUNK_SIZE.fullmatch(size) or not _FIELD_VALUE.fullmatch(extension):
+            raise ParseError("invalid chunk size line")
+        self._remaining = int(size, 16)
+        self._body_bytes += self._remaining
+        self._check_body_size(self._body_bytes)
+        self._state = _State.CHUNK_DATA if self._remaining else _State.TRAILERS
+
+
+class RequestParser(_MessageParser[RequestHead]):
+    """Turns the bytes of a client's stream into request events."""
+
+    _start_line_error = UriTooLongError
+
+    def _start_line(self, line: bytes) -> None:
+        parts = line.split(b" ")
+        if len(parts) != 3:
+            raise ParseError("malformed request line")
+        method, target, version = parts
+        if not _TOKEN.fullmatch(method):
+            raise ParseError("invalid method")
+        if not _TARGET.fullmatch(target):
+            raise ParseError("invalid request target")
+        _check_target_form(method, target)
+        self._method = method.decode("ascii")
+        self._target = target.decode("ascii")
+        self._version = _parse_version(version)
+        self._state = _State.HEADERS
 
     def _finish_head(self) -> RequestHead:
         headers = self._headers
@@ -342,25 +420,78 @@ class RequestParser:
             self._state = _State.CHUNK_SIZE
             return head
         head.content_length = _content_length(headers)
-        self._remaining = head.content_length or 0
-        self._check_body_size(self._remaining)
-        self._state = _State.BODY
+        self._fixed_length(head.content_length or 0)
         return head
 
-    def _check_body_size(self, size: int) -> None:
-        limit = self.limits.max_body
-        if limit is not None and size > limit:
-            raise BodyTooLargeError(f"body exceeds {limit} bytes")
 
-    def _chunk_size_line(self, line: bytes) -> None:
-        size, _, extension = line.partition(b";")
-        size = size.rstrip(b" \t")
-        if not _CHUNK_SIZE.fullmatch(size) or not _FIELD_VALUE.fullmatch(extension):
-            raise ParseError("invalid chunk size line")
-        self._remaining = int(size, 16)
-        self._body_bytes += self._remaining
-        self._check_body_size(self._body_bytes)
-        self._state = _State.CHUNK_DATA if self._remaining else _State.TRAILERS
+class ResponseParser(_MessageParser[ResponseHead]):
+    """Turns the bytes of a server's stream into response events.
+
+    A response's framing depends on the request it answers, so the parser
+    is told the request method: responses to HEAD never have a body, and
+    a 2xx answer to CONNECT turns the connection into a tunnel.
+    """
+
+    def __init__(self, limits: Limits | None = None, method: str = "GET") -> None:
+        super().__init__(limits)
+        self.method = method.upper()
+        self.switched = False
+        """True once a 101 or CONNECT tunnel ended HTTP on this connection."""
+
+    def start_next(self, method: str = "GET") -> None:
+        """Begin parsing the response to the next request, sent with ``method``."""
+        super().start_next()
+        self.method = method.upper()
+
+    def _start_line(self, line: bytes) -> None:
+        version, sp, rest = line.partition(b" ")
+        status, _, reason = rest.partition(b" ")
+        if not sp or not _STATUS.fullmatch(status):
+            raise ParseError("malformed status line")
+        if not _FIELD_VALUE.fullmatch(reason):
+            raise ParseError("invalid character in reason phrase")
+        self._version = _parse_version(version)
+        self._status = int(status)
+        self._reason = reason.decode("latin-1")
+        self._state = _State.HEADERS
+
+    def _finish_head(self) -> ResponseHead:
+        headers = self._headers
+        head = ResponseHead(self._status, self._reason, self._version, headers)
+        status = head.status
+        if status == 101 or (self.method == "CONNECT" and 200 <= status < 300):
+            self.switched = True
+            head.keep_alive = self.keep_alive = False
+            self._state = _State.DONE
+            return head
+        if head.informational:
+            # Interim response: the final one follows on the same message.
+            self._headers = Headers()
+            self._state = _State.START
+            return head
+        head.keep_alive = self.keep_alive = _keep_alive(head.version, headers)
+        if self.method == "HEAD" or status in (204, 304):
+            self._fixed_length(0)
+        elif "transfer-encoding" in headers and head.version >= (1, 1):
+            # RFC 9112 6.3: Transfer-Encoding overrides Content-Length, but
+            # a message that had both cannot safely share the connection.
+            if "content-length" in headers:
+                head.keep_alive = self.keep_alive = False
+            head.chunked = _is_chunked(headers)
+            if head.chunked:
+                self._state = _State.CHUNK_SIZE
+            else:
+                self._until_close(head)
+        elif "content-length" in headers:
+            head.content_length = _content_length(headers)
+            self._fixed_length(head.content_length or 0)
+        else:
+            self._until_close(head)
+        return head
+
+    def _until_close(self, head: ResponseHead) -> None:
+        head.keep_alive = self.keep_alive = False
+        self._state = _State.UNTIL_CLOSE
 
 
 def _check_target_form(method: bytes, target: bytes) -> None:
