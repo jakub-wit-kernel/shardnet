@@ -15,6 +15,7 @@ from shardnet.dns.rdata import (
     NS,
     PTR,
     SOA,
+    TXT,
     A,
     GenericRdata,
     Rdata,
@@ -176,3 +177,32 @@ def test_truncated_and_oversized_rdata() -> None:
         decode_rdata(RRType.SOA, Reader(b"\x00\x00\x00\x00\x00\x01"))
     with pytest.raises(WireError, match="1 trailing bytes in MX"):
         decode_rdata(RRType.MX, Reader(b"\x00\x01\x00!"))
+
+
+def test_txt_multiple_strings() -> None:
+    rdata = from_text(RRType.TXT, '"v=spf1 -all" second "" "q\\"x"')
+    assert rdata == TXT((b"v=spf1 -all", b"second", b"", b'q"x'))
+    assert rdata.to_text() == '"v=spf1 -all" "second" "" "q\\"x"'
+    assert rdata.to_bytes() == b'\x0bv=spf1 -all\x06second\x00\x03q"x'
+    check_round_trips(RRType.TXT, rdata)
+
+
+def test_txt_binary_and_escapes() -> None:
+    rdata = TXT((bytes(range(256))[:255],))
+    check_round_trips(RRType.TXT, rdata)
+    assert from_text(RRType.TXT, r'"\065\066"') == TXT((b"AB",))
+
+
+def test_txt_limits() -> None:
+    assert from_text(RRType.TXT, '"' + "x" * 255 + '"') == TXT((b"x" * 255,))
+    with pytest.raises(TextError, match="255 octets"):
+        from_text(RRType.TXT, '"' + "x" * 256 + '"')
+    with pytest.raises(TextError, match="at least one"):
+        from_text(RRType.TXT, "")
+
+
+def test_txt_wire_errors() -> None:
+    with pytest.raises(WireError, match="empty TXT"):
+        decode_rdata(RRType.TXT, Reader(b""))
+    with pytest.raises(WireError, match="truncated"):
+        decode_rdata(RRType.TXT, Reader(b"\x05abc"))

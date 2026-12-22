@@ -25,7 +25,7 @@ from typing import ClassVar, Self, TypeVar
 from .constants import RRType, type_to_text
 from .errors import TextError, WireError
 from .name import Name
-from .text import Token, parse_int, parse_ttl
+from .text import Token, decode_string, parse_int, parse_ttl, quote_string
 from .wire import Reader, Writer
 
 __all__ = [
@@ -35,6 +35,7 @@ __all__ = [
     "NS",
     "PTR",
     "SOA",
+    "TXT",
     "A",
     "GenericRdata",
     "Rdata",
@@ -296,6 +297,42 @@ class MX(Rdata):
         return cls(
             parse_int(tokens[0], 16, "MX preference"), _parse_name(tokens[1], origin)
         )
+
+
+@_register(RRType.TXT)
+@dataclass(frozen=True, slots=True)
+class TXT(Rdata):
+    """One or more character strings of up to 255 octets each."""
+
+    strings: tuple[bytes, ...]
+
+    def __post_init__(self) -> None:
+        if not self.strings:
+            raise TextError("TXT needs at least one string")
+        for s in self.strings:
+            if len(s) > 255:
+                raise TextError("TXT strings are limited to 255 octets")
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        for s in self.strings:
+            w.u8(len(s))
+            w.write(s)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        strings: list[bytes] = []
+        while r.remaining():
+            strings.append(r.read(r.u8()))
+        if not strings:
+            raise WireError("empty TXT rdata")
+        return cls(tuple(strings))
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return " ".join(quote_string(s) for s in self.strings)
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        return cls(tuple(decode_string(t) for t in tokens))
 
 
 def decode_rdata(rrtype: int, r: Reader) -> Rdata:
