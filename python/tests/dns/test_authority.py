@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import pytest
+
+from shardnet.dns.authority import Authority
+from shardnet.dns.constants import Flag, Rcode, RRClass, RRType
+from shardnet.dns.message import Message, Question
+from shardnet.dns.name import Name
+from shardnet.dns.zone import Zone
+from shardnet.dns.zonefile import parse_zone_text
+
+ORIGIN = Name.from_text("example.com.")
+
+ZONE = """\
+$TTL 3600
+@       SOA ns1 hostmaster 1 7200 900 604800 300
+@       NS  ns1
+ns1     A   192.0.2.53
+www     A   192.0.2.1
+www     A   192.0.2.2
+www     TXT "web"
+a.b.c   A   192.0.2.3
+"""
+
+SUB = """\
+$TTL 60
+@   SOA ns1 hostmaster 7 1 1 1 30
+@   NS  ns1
+ns1 A   192.0.2.54
+www A   192.0.2.100
+"""
+
+
+def make_zone(text: str, origin: Name = ORIGIN) -> Zone:
+    return Zone.from_records(origin, parse_zone_text(text, origin))
+
+
+@pytest.fixture
+def authority() -> Authority:
+    sub = Name.from_text("sub.example.com.")
+    return Authority([make_zone(ZONE), make_zone(SUB, sub)])
+
+
+def ask(
+    auth: Authority, name: str, rrtype: int = RRType.A, rrclass: int = RRClass.IN
+) -> Message:
+    query = Message(
+        id=42,
+        flags=Flag.RD,
+        questions=[Question(Name.from_text(name), rrtype, rrclass)],
+    )
+    return auth.answer(query)
+
+
+def answers(resp: Message) -> list[str]:
+    return [rr.to_text() for rr in resp.answer]
+
+
+def test_exact_answer_is_authoritative(authority: Authority) -> None:
+    resp = ask(authority, "www.example.com.")
+    assert resp.id == 42
+    assert resp.rcode == Rcode.NOERROR
+    assert resp.flags == Flag.QR | Flag.AA | Flag.RD
+    assert answers(resp) == [
+        "www.example.com.\t3600\tIN\tA\t192.0.2.1",
+        "www.example.com.\t3600\tIN\tA\t192.0.2.2",
+    ]
+    assert resp.authority == []
+
+
+def test_answer_keeps_the_query_case(authority: Authority) -> None:
+    resp = ask(authority, "WWW.Example.COM.")
+    assert resp.question.name.to_text() == "WWW.Example.COM."
+    assert len(resp.answer) == 2
+
+
+def test_nxdomain_carries_soa_with_negative_ttl(authority: Authority) -> None:
+    resp = ask(authority, "nope.example.com.")
+    assert resp.rcode == Rcode.NXDOMAIN
+    assert Flag.AA in resp.flags
+    assert resp.answer == []
+    (soa,) = resp.authority
+    assert soa.rrtype == RRType.SOA
+    assert soa.name == ORIGIN
+    assert soa.ttl == 300  # min(SOA TTL 3600, MINIMUM 300)
+
+
+def test_nodata_for_missing_type(authority: Authority) -> None:
+    resp = ask(authority, "www.example.com.", RRType.AAAA)
+    assert resp.rcode == Rcode.NOERROR
+    assert resp.answer == []
+    assert [rr.rrtype for rr in resp.authority] == [RRType.SOA]
+
+
+def test_nodata_for_empty_non_terminal(authority: Authority) -> None:
+    for name in ("b.c.example.com.", "c.example.com."):
+        resp = ask(authority, name)
+        assert resp.rcode == Rcode.NOERROR, name
+        assert [rr.rrtype for rr in resp.authority] == [RRType.SOA]
+
+
+def test_any_returns_every_rrset(authority: Authority) -> None:
+    resp = ask(authority, "www.example.com.", RRType.ANY)
+    assert sorted({rr.rrtype for rr in resp.answer}) == [RRType.A, RRType.TXT]
+
+
+def test_longest_matching_zone_wins(authority: Authority) -> None:
+    resp = ask(authority, "www.sub.example.com.")
+    assert answers(resp) == ["www.sub.example.com.\t60\tIN\tA\t192.0.2.100"]
+    neg = ask(authority, "x.sub.example.com.")
+    assert neg.authority[0].name == Name.from_text("sub.example.com.")
+    assert neg.authority[0].ttl == 30
+
+
+def test_names_outside_every_zone_are_refused(authority: Authority) -> None:
+    resp = ask(authority, "www.example.org.")
+    assert resp.rcode == Rcode.REFUSED
+    assert Flag.AA not in resp.flags
+    assert resp.answer == resp.authority == []
+    assert ask(authority, "com.").rcode == Rcode.REFUSED
+
+
+def test_other_classes_are_refused(authority: Authority) -> None:
+    assert ask(authority, "www.example.com.", rrclass=RRClass.CH).rcode == Rcode.REFUSED
+
+
+def test_replace_swaps_zones_and_rejects_duplicates(authority: Authority) -> None:
+    authority.replace([make_zone(SUB, ORIGIN)])
+    assert [z.origin for z in authority.zones] == [ORIGIN]
+    assert answers(ask(authority, "www.example.com.")) == [
+        "www.example.com.\t60\tIN\tA\t192.0.2.100"
+    ]
+    with pytest.raises(ValueError, match="given twice"):
+        authority.replace([make_zone(ZONE), make_zone(ZONE)])
