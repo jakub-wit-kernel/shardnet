@@ -220,6 +220,18 @@ class KVClient:
                     raise reply
         return replies
 
+    def subscribe_mode(self, on_frame: Callable[[Any], Awaitable[None]]) -> None:
+        """Hand every incoming frame to ``on_frame``, as after SUBSCRIBE.
+
+        For raw streaming (the CLI); :class:`PubSub` is the structured way.
+        """
+        self._on_push = on_frame
+        self._is_push = lambda value: True
+
+    async def wait_closed(self) -> None:
+        """Wait until the connection is lost or closed."""
+        await asyncio.wait([self._read_task])
+
     def pipeline(self) -> Pipeline:
         return Pipeline(self)
 

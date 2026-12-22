@@ -6,6 +6,8 @@ Commands::
     shardnet kv serve [--host H] [--port P] [--config FILE] [--dir DIR]
                       [--appendonly] [--maxmemory SIZE]
                       [--maxmemory-policy POLICY] [--requirepass PASS]
+    shardnet kv cli [-h HOST] [-p PORT] [-a PASS] [-n DB] [--resp3]
+                    [--raw | --no-raw] [command [arg ...]]
 
 ``serve`` settings come from, lowest precedence first: defaults, the
 TOML file (keys are the setting names, e.g. ``maxmemory_policy``),
@@ -13,28 +15,160 @@ TOML file (keys are the setting names, e.g. ``maxmemory_policy``),
 prints ``listening kv=<port>`` on stdout, then runs until SIGINT or
 SIGTERM, lets clients finish, and syncs the AOF (and saves a snapshot
 if save points are set) before exiting.
+
+``cli`` behaves like redis-cli: with a command it runs it once and
+prints the reply; without one it reads commands from stdin, with a
+prompt when stdin is a terminal. Replies are formatted for humans when
+stdout is a terminal (``1) "a"``, ``(integer) 3``, ``(nil)``) and printed
+raw otherwise; ``--raw`` and ``--no-raw`` force either. SUBSCRIBE and
+PSUBSCRIBE stream messages until interrupted.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import importlib
+import os
 import sys
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import IO, Any
 
 from shardnet.common.config import build, env_overrides, load_toml, merge
-from shardnet.common.errors import ConfigError, ShardnetError
-from shardnet.common.lifecycle import run_service
+from shardnet.common.errors import ConfigError, ProtocolError, ShardnetError
+from shardnet.common.lifecycle import ShutdownSignal, run_service
 from shardnet.common.log import configure_logging
+from shardnet.common.netutil import format_address
 
+from .client import KVClient
 from .config import KVConfig
 from .evict import POLICIES
+from .parser import split_args
+from .resp import (
+    NULL_ARRAY,
+    Attributed,
+    BigNumber,
+    ReplyError,
+    RespSet,
+    SimpleString,
+    VerbatimString,
+    format_double,
+)
 from .server import KVServer
 
-__all__ = ["build_parser", "load_config", "main"]
+__all__ = ["build_parser", "load_config", "main", "render"]
 
 ENV_PREFIX = "SHARDNET_KV"
+_SUBSCRIBE = frozenset({b"subscribe", b"psubscribe"})
+
+
+# -- reply formatting ---------------------------------------------------------
+
+
+_ESCAPES = {
+    ord("\\"): "\\\\",
+    ord('"'): '\\"',
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+    ord("\t"): "\\t",
+    ord("\a"): "\\a",
+    ord("\b"): "\\b",
+}
+
+
+def quote(data: bytes) -> str:
+    """``data`` as redis-cli shows a bulk string: quoted, non-ASCII escaped."""
+    out = ['"']
+    for b in data:
+        if b in _ESCAPES:
+            out.append(_ESCAPES[b])
+        elif 32 <= b < 127:
+            out.append(chr(b))
+        else:
+            out.append(f"\\x{b:02x}")
+    out.append('"')
+    return "".join(out)
+
+
+def _items(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        return list(value.items())
+    return list(value)
+
+
+def _tty_lines(value: Any) -> list[str]:
+    if isinstance(value, Attributed):
+        value = value.value
+    if isinstance(value, ReplyError):
+        return [f"(error) {value.message}"]
+    if value is None or value is NULL_ARRAY:
+        return ["(nil)"]
+    if isinstance(value, SimpleString):
+        return [value.decode("utf-8", "replace")]
+    if isinstance(value, VerbatimString):
+        return value.data.decode("utf-8", "replace").splitlines() or [""]
+    if isinstance(value, bool):
+        return ["(true)" if value else "(false)"]
+    if isinstance(value, BigNumber):
+        return [f"(big number) {int(value)}"]
+    if isinstance(value, int):
+        return [f"(integer) {value}"]
+    if isinstance(value, float):
+        return [f"(double) {format_double(value).decode()}"]
+    if isinstance(value, bytes):
+        return [quote(value)]
+    items = _items(value)
+    if not items:
+        if isinstance(value, dict):
+            return ["(empty hash)"]
+        return ["(empty set)" if isinstance(value, RespSet) else "(empty array)"]
+    mark = (
+        "#" if isinstance(value, dict) else "~" if isinstance(value, RespSet) else ")"
+    )
+    width = len(str(len(items)))
+    lines: list[str] = []
+    for i, item in enumerate(items, 1):
+        label = f"{i:>{width}}{mark} "
+        element = item
+        if isinstance(value, dict):
+            key, element = item
+            label += _tty_lines(key)[0] + " => "
+        child = _tty_lines(element)
+        lines.append(label + child[0])
+        lines += [" " * len(label) + line for line in child[1:]]
+    return lines
+
+
+def _raw_lines(value: Any) -> list[bytes]:
+    if isinstance(value, Attributed):
+        value = value.value
+    if isinstance(value, ReplyError):
+        return [value.message.encode()]
+    if value is None or value is NULL_ARRAY:
+        return [b""]
+    if isinstance(value, VerbatimString):
+        return [value.data]
+    if isinstance(value, bool):
+        return [b"1" if value else b"0"]
+    if isinstance(value, int):
+        return [b"%d" % value]
+    if isinstance(value, float):
+        return [format_double(value)]
+    if isinstance(value, bytes):
+        return [bytes(value)]
+    lines: list[bytes] = []
+    for item in _items(value):
+        for part in item if isinstance(value, dict) else (item,):
+            lines += _raw_lines(part)
+    return lines
+
+
+def render(value: Any, *, raw: bool) -> bytes:
+    """A reply as redis-cli prints it, without the final newline."""
+    if raw:
+        return b"\n".join(_raw_lines(value))
+    return "\n".join(_tty_lines(value)).encode()
 
 
 # -- serve --------------------------------------------------------------------
@@ -79,6 +213,129 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- cli ----------------------------------------------------------------------
+
+
+class _Repl:
+    """Runs commands for ``shardnet kv cli`` and prints their replies."""
+
+    def __init__(
+        self, client: KVClient, args: argparse.Namespace, out: IO[bytes]
+    ) -> None:
+        self.client = client
+        self.args = args
+        self.out = out
+        self.db = args.db
+        self.raw = args.raw if args.raw is not None else not out.isatty()
+
+    def print(self, value: Any) -> None:
+        self.out.write(render(value, raw=self.raw) + b"\n")
+        self.out.flush()
+
+    @property
+    def prompt(self) -> str:
+        where = format_address(self.args.host, self.args.port)
+        return f"{where}[{self.db}]> " if self.db else f"{where}> "
+
+    async def run(self, argv: list[bytes]) -> bool:
+        """Run one command; False if the reply was an error."""
+        name = argv[0].lower()
+        if name in _SUBSCRIBE:
+            await self.stream(argv)
+            return True
+        try:
+            reply = await self.client.execute(*argv)
+        except ReplyError as e:
+            reply = e
+        self.print(reply)
+        if name == b"select" and reply == b"OK":
+            self.db = int(argv[1])
+        return not isinstance(reply, ReplyError)
+
+    async def stream(self, argv: list[bytes]) -> None:
+        """Print every frame after SUBSCRIBE until interrupted or closed."""
+        if not self.raw:
+            self.out.write(b"Reading messages... (press Ctrl-C to quit)\n")
+        frames: asyncio.Queue[Any] = asyncio.Queue(1024)
+        self.client.subscribe_mode(frames.put)
+        self.client.send([argv], expect=False)
+        async with ShutdownSignal() as stop:
+            while not stop.is_set() and not self.client.closed:
+                getter = asyncio.ensure_future(frames.get())
+                stopper = asyncio.ensure_future(stop.wait())
+                closer = asyncio.ensure_future(self.client.wait_closed())
+                done, pending = await asyncio.wait(
+                    {getter, stopper, closer}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                if getter in done:
+                    self.print(getter.result())
+
+    async def interactive(self, lines: Callable[[str], str]) -> int:
+        """Read commands until EOF; ``lines`` is ``input`` or a stand-in."""
+        loop = asyncio.get_running_loop()
+        status = 0
+        while not self.client.closed:
+            prompt = self.prompt if sys.stdin.isatty() else ""
+            try:
+                line = await loop.run_in_executor(None, lines, prompt)
+            except EOFError:
+                break
+            try:
+                argv = split_args(os.fsencode(line))
+            except ValueError:
+                print("Invalid argument(s)", file=sys.stderr)
+                continue
+            if not argv:
+                continue
+            if argv[0].lower() in (b"quit", b"exit"):
+                break
+            if not await self.run(argv):
+                status = 1
+        return status
+
+
+async def _cli(args: argparse.Namespace) -> int:
+    where = format_address(args.host, args.port)
+    try:
+        client = await KVClient.connect(
+            args.host,
+            args.port,
+            password=args.password,
+            db=args.db,
+            protocol=3 if args.resp3 else 2,
+            connect_timeout=args.timeout,
+        )
+    except (OSError, TimeoutError) as e:
+        reason = getattr(e, "strerror", None) or str(e) or "timed out"
+        print(f"Could not connect to {where}: {reason}", file=sys.stderr)
+        return 1
+    except ReplyError as e:
+        print(f"(error) {e.message}", file=sys.stderr)
+        return 1
+    async with client:
+        repl = _Repl(client, args, sys.stdout.buffer)
+        try:
+            if args.command:
+                ok = await repl.run([os.fsencode(a) for a in args.command])
+                return 0 if ok else 1
+            return await repl.interactive(input)
+        except (ConnectionError, ProtocolError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+
+
+def _cmd_cli(args: argparse.Namespace) -> int:
+    with contextlib.suppress(ImportError):
+        # Importing it is what gives input() line editing and history.
+        importlib.import_module("readline")
+    try:
+        return asyncio.run(_cli(args))
+    except KeyboardInterrupt:
+        return 130
+
+
 # -- arguments ----------------------------------------------------------------
 
 
@@ -111,6 +368,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.set_defaults(func=_cmd_serve)
 
+    cli = sub.add_parser("cli", help="run commands, like redis-cli", add_help=False)
+    cli.add_argument("--help", action="help", help="show this help and exit")
+    cli.add_argument("-h", "--host", default="127.0.0.1", help="server host")
+    cli.add_argument("-p", "--port", type=int, default=6379, help="server port")
+    cli.add_argument("-a", "--password", help="password to AUTH with")
+    cli.add_argument("-n", "--db", type=int, default=0, help="database number")
+    cli.add_argument("--resp3", action="store_true", help="use RESP3 (HELLO 3)")
+    cli.add_argument(
+        "--timeout", type=float, default=10.0, help="connect timeout in seconds"
+    )
+    raw = cli.add_mutually_exclusive_group()
+    raw.add_argument(
+        "--raw", dest="raw", action="store_true", default=None, help="raw replies"
+    )
+    raw.add_argument(
+        "--no-raw", dest="raw", action="store_false", help="formatted replies"
+    )
+    cli.add_argument("command", nargs=argparse.REMAINDER, help="command to run")
+    cli.set_defaults(func=_cmd_cli)
     return parser
 
 
