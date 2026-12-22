@@ -22,15 +22,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from shardnet.common.log import get_logger
+
 from . import commands as _commands  # noqa: F401  (registers every command)
 from .config import KVConfig
 from .db import Clock, Database, Keyspace, KeyspaceEvents
 from .errors import arity_error
+from .pubsub import PubSubHub
 from .registry import COMMANDS, CommandSpec
 from .resp import ReplyError
 from .session import Session
 
 __all__ = ["CommandStats", "Engine"]
+
+log = get_logger("kv")
 
 Propagator = Callable[[int, list[list[bytes]]], None]
 
@@ -45,6 +50,7 @@ class CommandStats:
 class EngineStats:
     connections_received: int = 0
     connections_rejected: int = 0
+    output_limit_disconnects: int = 0
     commands_processed: int = 0
     errors: int = 0
     per_command: dict[str, CommandStats] = field(default_factory=dict)
@@ -80,6 +86,7 @@ class Engine(KeyspaceEvents):
         self.started_ms = self.keyspace.clock.now_ms()
         self.stats = EngineStats()
         self.propagators: list[Propagator] = []
+        self.pubsub = PubSubHub()
         self._propagate_as: list[list[bytes]] | None = None
 
     # -- sessions ---------------------------------------------------------
@@ -97,6 +104,7 @@ class Engine(KeyspaceEvents):
     def close_session(self, session: Session) -> None:
         """Forget a session whose connection is gone."""
         session.closing = True
+        self.pubsub.drop(session)
         self.sessions.pop(session.id, None)
 
     # -- execution --------------------------------------------------------
@@ -185,6 +193,36 @@ class Engine(KeyspaceEvents):
                 db.data.rehash_for(0.001)
             if db.expires.is_rehashing:
                 db.expires.rehash_for(0.001)
+
+    def check_output_limits(self, session: Session) -> None:
+        """Disconnect ``session`` if its unsent output broke its class limit."""
+        kind = "pubsub" if session.subscriptions else "normal"
+        limit = self.config.output_limits.get(kind)
+        if limit is None or session.closing:
+            return
+        size = session.output_size()
+        if limit.hard and size > limit.hard:
+            self._drop_slow_client(session, size, "hard")
+            return
+        if not limit.soft or size <= limit.soft:
+            session.soft_limit_since = None
+            return
+        now = self.keyspace.clock.now_ms()
+        if session.soft_limit_since is None:
+            session.soft_limit_since = now
+        elif now - session.soft_limit_since > limit.soft_seconds * 1000:
+            self._drop_slow_client(session, size, "soft")
+
+    def _drop_slow_client(self, session: Session, size: int, which: str) -> None:
+        log.warning(
+            "closing client id=%d addr=%s: output buffer %d bytes over the %s limit",
+            session.id,
+            session.addr,
+            size,
+            which,
+        )
+        self.stats.output_limit_disconnects += 1
+        session.close(abort=True)
 
     def _close_idle_clients(self) -> None:
         timeout_ms = int(self.config.timeout * 1000)

@@ -29,9 +29,19 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:
     from .session import Session
 
-__all__ = ["COMMANDS", "CommandSpec", "Handler", "command"]
+__all__ = ["COMMANDS", "NO_REPLY", "CommandSpec", "Handler", "command"]
 
 Handler = Callable[["Session", list[bytes]], Any]
+
+
+class _NoReply:
+    def __repr__(self) -> str:
+        return "NO_REPLY"
+
+
+# Returned by handlers that already sent their replies through the session
+# (SUBSCRIBE and friends answer once per channel).
+NO_REPLY: Final[Any] = _NoReply()
 
 _KNOWN_FLAGS: Final = frozenset(
     {

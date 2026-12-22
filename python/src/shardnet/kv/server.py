@@ -31,6 +31,7 @@ from shardnet.common.netutil import bind_tcp, format_address
 from .config import KVConfig
 from .engine import Engine
 from .parser import DEFAULT_MAX_MULTIBULK_LEN, NEED_MORE, RespParser
+from .registry import NO_REPLY
 from .resp import ReplyError, encode
 from .session import Session
 
@@ -75,7 +76,7 @@ class Connection(asyncio.Protocol):
             addr=_peer(transport, "peername"),
             laddr=_peer(transport, "sockname"),
             deliver=self._deliver,
-            close=self.close,
+            close=self._close_from_engine,
             output_size=transport.get_write_buffer_size,
             input_size=lambda: self.parser.buffered,
         )
@@ -141,7 +142,8 @@ class Connection(asyncio.Protocol):
                 if argv is NEED_MORE:
                     break
                 reply = self.engine.execute(session, argv)
-                self._pending.append(encode(reply, session.protocol))
+                if reply is not NO_REPLY:
+                    self._pending.append(encode(reply, session.protocol))
                 if session.authenticated and self._preauth:
                     self._set_limits(authenticated=True)
                 if session.close_after_reply:
@@ -157,6 +159,8 @@ class Connection(asyncio.Protocol):
             self._pending.clear()
             if not self.transport.is_closing():
                 self.transport.write(data)
+                if self.session is not None:
+                    self.engine.check_output_limits(self.session)
 
     def _deliver(self, reply: Any) -> None:
         session = self.session
@@ -165,6 +169,12 @@ class Connection(asyncio.Protocol):
         self._pending.append(encode(reply, session.protocol))
         if not self._processing:
             self._flush()
+
+    def _close_from_engine(self, abort: bool) -> None:
+        if abort:
+            self.abort()
+        else:
+            self.close()
 
     def close(self) -> None:
         """Write what is pending, then close the connection."""
@@ -180,6 +190,7 @@ class Connection(asyncio.Protocol):
     def abort(self) -> None:
         """Close immediately, discarding unsent output."""
         self._closing = True
+        self._pending.clear()
         if self.transport is not None:
             self.transport.abort()
 

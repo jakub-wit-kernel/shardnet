@@ -32,7 +32,7 @@ class Session:
         addr: str = "",
         laddr: str = "",
         deliver: Callable[[Any], None] | None = None,
-        close: Callable[[], None] | None = None,
+        close: Callable[[bool], None] | None = None,
         output_size: Callable[[], int] | None = None,
         input_size: Callable[[], int] | None = None,
     ) -> None:
@@ -97,10 +97,14 @@ class Session:
         if self._deliver is not None and not self.closing:
             self._deliver(reply)
 
-    def close(self) -> None:
-        """Ask the connection to disconnect this client."""
+    def close(self, *, abort: bool = False) -> None:
+        """Ask the connection to disconnect this client.
+
+        ``abort`` discards unsent output instead of flushing it first, for
+        clients disconnected because their output grew too large.
+        """
         if self.closing:
             return
         self.closing = True
         if self._close is not None:
-            self._close()
+            self._close(abort)
