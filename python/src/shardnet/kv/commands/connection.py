@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Connection commands: PING, ECHO, QUIT, SELECT, AUTH and HELLO.
+"""Connection commands: PING, ECHO, QUIT, SELECT, AUTH, HELLO and RESET.
 
 There is a single ``default`` user whose password is ``requirepass``;
 passwords are compared in constant time. HELLO switches the session's
@@ -13,6 +13,7 @@ import hmac
 from typing import Any
 
 from ..errors import SYNTAX, parse_int
+from ..info import COMPAT_VERSION
 from ..registry import command
 from ..resp import OK, ReplyError, SimpleString
 from ..session import Session
@@ -49,8 +50,6 @@ def select(s: Session, argv: list[bytes]) -> Any:
 
 
 _WRONGPASS = "WRONGPASS invalid username-password pair or user is disabled."
-# The Redis version whose behaviour this server follows, as HELLO reports.
-COMPAT_VERSION = "7.2.0"
 
 
 def check_password(s: Session, username: bytes, password: bytes) -> None:
@@ -133,3 +132,15 @@ def hello(s: Session, argv: list[bytes]) -> Any:
         b"role": b"master",
         b"modules": [],
     }
+
+
+@command("reset", 1, "noauth pubsub tx fast")
+def reset(s: Session, argv: list[bytes]) -> Any:
+    engine = s.engine
+    engine.end_transaction(s)
+    engine.pubsub.drop(s)
+    s.db_index = 0
+    s.protocol = 2
+    s.name = b""
+    s.authenticated = not engine.config.requirepass
+    return SimpleString(b"RESET")

@@ -4,18 +4,36 @@
 Field names are Redis's configuration names with dashes turned into
 underscores (``maxmemory-policy`` is ``maxmemory_policy``), so a setting
 reads the same in a TOML file, in ``SHARDNET_KV_*`` environment
-variables and in CONFIG GET/SET.
+variables and in CONFIG GET/SET. The one exception is ``host``, which
+CONFIG calls ``bind`` as Redis does.
+
+CONFIG SET goes through :func:`apply_params`, which converts every value,
+builds a new config with :func:`dataclasses.replace` so the usual
+validation runs, and only then copies the result into the live object:
+a multi-parameter CONFIG SET is all or nothing.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import re
+import typing
 from dataclasses import dataclass, field
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal, get_args, get_origin, get_type_hints
 
 from shardnet.common.config import duration_field, size_field
 
-__all__ = ["KVConfig", "OutputLimit", "parse_memory", "parse_output_limits"]
+__all__ = [
+    "ConfigSetError",
+    "KVConfig",
+    "OutputLimit",
+    "apply_params",
+    "format_param",
+    "param_names",
+    "parse_memory",
+    "parse_output_limits",
+]
 
 _MEMORY_RE = re.compile(r"(\d+)([kmg]b?)?", re.IGNORECASE)
 _MEMORY_UNITS = {
@@ -127,3 +145,91 @@ class KVConfig:
         if self.proto_max_bulk_len < 1024 * 1024:
             raise ValueError("proto_max_bulk_len must be at least 1MiB")
         self.output_limits = parse_output_limits(self.client_output_buffer_limit)
+
+
+# Settings that only take effect at startup.
+_IMMUTABLE = frozenset({"host", "port", "databases"})
+_RENAMED = {"host": "bind"}
+
+
+class ConfigSetError(ValueError):
+    """A CONFIG SET argument was rejected; ``name`` is the Redis name."""
+
+    def __init__(self, name: str, reason: str) -> None:
+        super().__init__(f"{name}: {reason}")
+        self.name = name
+        self.reason = reason
+
+
+def param_names() -> dict[str, str]:
+    """Redis-style parameter name -> KVConfig attribute."""
+    return {
+        _RENAMED.get(f.name, f.name.replace("_", "-")): f.name
+        for f in dataclasses.fields(KVConfig)
+        if f.init
+    }
+
+
+def format_param(config: KVConfig, attr: str) -> str:
+    """A setting rendered the way CONFIG GET reports it."""
+    value = getattr(config, attr)
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _convert(attr: str, text: str) -> Any:
+    hint = get_type_hints(KVConfig)[attr]
+    meta = {f.name: f.metadata for f in dataclasses.fields(KVConfig)}[attr]
+    if hint is bool:
+        if text.lower() not in ("yes", "no"):
+            raise ValueError("argument must be 'yes' or 'no'")
+        return text.lower() == "yes"
+    if hint is int:
+        if meta.get("shardnet.unit") == "size":
+            return parse_memory(text)
+        try:
+            return int(text)
+        except ValueError:
+            raise ValueError("argument couldn't be parsed into an integer") from None
+    if hint is float:
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError("argument couldn't be parsed into a number") from None
+        if value < 0:
+            raise ValueError("argument must be >= 0")
+        return value
+    if get_origin(hint) is typing.Literal:
+        if text.lower() not in get_args(hint):
+            raise ValueError(f"argument must be one of {', '.join(get_args(hint))}")
+        return text.lower()
+    if hint is Path:
+        return Path(text)
+    return text
+
+
+def apply_params(config: KVConfig, pairs: list[tuple[str, str]]) -> list[str]:
+    """Validate and apply CONFIG SET pairs atomically; returns changed attrs."""
+    names = param_names()
+    changes: dict[str, Any] = {}
+    for name, text in pairs:
+        attr = names.get(name.lower())
+        if attr is None:
+            raise ConfigSetError(name, "unknown option")
+        if attr in _IMMUTABLE:
+            raise ConfigSetError(name, "can't set immutable config")
+        try:
+            changes[attr] = _convert(attr, text)
+        except ValueError as e:
+            raise ConfigSetError(name, str(e)) from None
+    try:
+        updated = dataclasses.replace(config, **changes)
+    except ValueError as e:
+        name = next(n for n, a in names.items() if a in changes)
+        raise ConfigSetError(name, str(e)) from None
+    for f in dataclasses.fields(KVConfig):
+        setattr(config, f.name, getattr(updated, f.name))
+    return list(changes)

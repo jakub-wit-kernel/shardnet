@@ -18,6 +18,7 @@ The engine knows nothing about sockets; the network layer feeds it.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +50,7 @@ Propagator = Callable[[int, list[list[bytes]]], None]
 class CommandStats:
     calls: int = 0
     failed: int = 0
+    usec: int = 0
 
 
 @dataclass(slots=True)
@@ -180,6 +182,7 @@ class Engine(KeyspaceEvents):
         db_index = session.db_index
         self._propagate_as = None
         ks.freeze_time()
+        started = time.perf_counter_ns()
         try:
             reply = spec.handler(session, argv)
         except ReplyError as e:
@@ -187,6 +190,7 @@ class Engine(KeyspaceEvents):
         finally:
             ks.unfreeze_time()
             ks.settle()
+        stats.usec += (time.perf_counter_ns() - started) // 1000
         if isinstance(reply, ReplyError):
             stats.failed += 1
             self.stats.errors += 1
@@ -213,6 +217,18 @@ class Engine(KeyspaceEvents):
     def propagate(self, db_index: int, commands: list[list[bytes]]) -> None:
         for sink in self.propagators:
             sink(db_index, commands)
+
+    # -- configuration ------------------------------------------------------
+
+    def config_changed(self, attrs: list[str]) -> None:
+        """React to CONFIG SET: apply settings that need more than a field."""
+        if "maxmemory" in attrs or "maxmemory_policy" in attrs:
+            self.free_memory()
+
+    def reset_stats(self) -> None:
+        self.stats = EngineStats()
+        ks = self.keyspace
+        ks.hits = ks.misses = ks.expired_keys = ks.evicted_keys = 0
 
     # -- memory -------------------------------------------------------------
 
