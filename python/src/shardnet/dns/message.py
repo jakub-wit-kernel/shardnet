@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DNS messages: header, question and the three record sections.
+
+:class:`Message` is a mutable working object: servers build responses by
+appending to its sections, then call :meth:`Message.to_wire`. Decoding is
+strict. Every count in the header must be matched by complete records,
+and bytes left over after the last section are an error, because a
+lenient parser is exactly what an attacker probing for cache poisoning
+looks for.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+
+from .constants import (
+    Flag,
+    Opcode,
+    Rcode,
+    RRClass,
+    class_from_text,
+    class_to_text,
+    type_from_text,
+    type_to_text,
+)
+from .errors import TextError, WireError
+from .name import Name
+from .rdata import Rdata, decode_rdata, rdata_from_text
+from .text import MAX_TTL, Token, parse_ttl, tokenize
+from .wire import Reader, Writer
+
+__all__ = [
+    "HEADER_SIZE",
+    "Message",
+    "Question",
+    "ResourceRecord",
+    "parse_rr_fields",
+]
+
+HEADER_SIZE = 12
+
+_NO_FLAGS = Flag(0)
+_FLAG_MASK = int(Flag.QR | Flag.AA | Flag.TC | Flag.RD | Flag.RA | Flag.AD | Flag.CD)
+
+
+@dataclass(frozen=True, slots=True)
+class Question:
+    name: Name
+    rrtype: int
+    rrclass: int = RRClass.IN
+
+    def to_wire(self, w: Writer) -> None:
+        w.name(self.name)
+        w.u16(self.rrtype)
+        w.u16(self.rrclass)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Question:
+        return cls(r.name(), r.u16(), r.u16())
+
+    def matches(self, other: Question) -> bool:
+        """Same name (ignoring case), type and class."""
+        return (
+            self.name == other.name
+            and self.rrtype == other.rrtype
+            and self.rrclass == other.rrclass
+        )
+
+    def to_text(self) -> str:
+        return f"{self.name} {class_to_text(self.rrclass)} {type_to_text(self.rrtype)}"
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceRecord:
+    """One resource record. ``rrtype`` is explicit so opaque rdata works."""
+
+    name: Name
+    rrtype: int
+    rrclass: int
+    ttl: int
+    rdata: Rdata
+
+    @classmethod
+    def make(
+        cls, name: Name, ttl: int, rdata: Rdata, rrclass: int = RRClass.IN
+    ) -> ResourceRecord:
+        """A record of the type ``rdata`` is registered for."""
+        if not rdata.rrtype:
+            raise ValueError("opaque rdata needs an explicit rrtype")
+        return cls(name, rdata.rrtype, rrclass, ttl, rdata)
+
+    def with_ttl(self, ttl: int) -> ResourceRecord:
+        return replace(self, ttl=ttl)
+
+    def with_name(self, name: Name) -> ResourceRecord:
+        return replace(self, name=name)
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        w.name(self.name, compress=compress)
+        w.u16(self.rrtype)
+        w.u16(self.rrclass)
+        w.u32(self.ttl)
+        length_at = w.mark()
+        w.u16(0)
+        self.rdata.to_wire(w, compress=compress)
+        w.patch_u16(length_at, len(w) - length_at - 2)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> ResourceRecord:
+        name = r.name()
+        rrtype = r.u16()
+        rrclass = r.u16()
+        ttl = r.u32()
+        rdata = decode_rdata(rrtype, r.sub(r.u16()))
+        return cls(name, rrtype, rrclass, ttl, rdata)
+
+    def to_text(self, origin: Name | None = None) -> str:
+        owner = (
+            self.name.to_text()
+            if origin is None
+            else self.name.to_relative_text(origin)
+        )
+        return (
+            f"{owner}\t{self.ttl}\t{class_to_text(self.rrclass)}\t"
+            f"{type_to_text(self.rrtype)}\t{self.rdata.to_text(origin)}"
+        )
+
+    @classmethod
+    def from_text(cls, text: str, origin: Name | None = None) -> ResourceRecord:
+        """Parse ``owner [ttl] [class] type rdata`` on one line."""
+        tokens = tokenize(text)
+        if not tokens:
+            raise TextError("empty record")
+        name = Name.from_text(tokens[0].text, origin)
+        ttl, rrclass, rrtype, rest = parse_rr_fields(tokens[1:])
+        if ttl is None:
+            raise TextError("record has no TTL")
+        rdata = rdata_from_text(rrtype, rest, origin)
+        return cls(name, rrtype, RRClass.IN if rrclass is None else rrclass, ttl, rdata)
+
+
+def _try_class(text: str) -> int | None:
+    try:
+        return class_from_text(text)
+    except ValueError:
+        return None
+
+
+def parse_rr_fields(
+    tokens: Sequence[Token],
+) -> tuple[int | None, int | None, int, Sequence[Token]]:
+    """Split ``[ttl] [class] type rdata...`` (TTL and class in any order).
+
+    Returns the TTL and class when present, the type, and the rdata
+    tokens. Shared by single-record parsing and the zone file reader,
+    which fills the missing TTL and class from its own state.
+    """
+    ttl: int | None = None
+    rrclass: int | None = None
+    i = 0
+    while i < len(tokens):
+        text = tokens[i].text
+        if tokens[i].quoted:
+            break
+        if ttl is None and text[:1].isdigit():
+            ttl = parse_ttl(text)
+        elif rrclass is None and (value := _try_class(text)) is not None:
+            rrclass = value
+        else:
+            break
+        i += 1
+    if i >= len(tokens):
+        raise TextError("record has no type")
+    try:
+        rrtype = type_from_text(tokens[i].text)
+    except ValueError as e:
+        raise TextError(str(e)) from None
+    return ttl, rrclass, rrtype, tokens[i + 1 :]
+
+
+@dataclass(slots=True)
+class Message:
+    """A DNS message (see the module docstring)."""
+
+    id: int = 0
+    flags: Flag = _NO_FLAGS
+    opcode: int = Opcode.QUERY
+    rcode: int = Rcode.NOERROR
+    questions: list[Question] = field(default_factory=list)
+    answer: list[ResourceRecord] = field(default_factory=list)
+    authority: list[ResourceRecord] = field(default_factory=list)
+    additional: list[ResourceRecord] = field(default_factory=list)
+
+    @property
+    def question(self) -> Question:
+        """The single question of an ordinary query."""
+        if len(self.questions) != 1:
+            raise ValueError(f"message has {len(self.questions)} questions")
+        return self.questions[0]
+
+    def make_response(self) -> Message:
+        """An empty response echoing the ID, opcode, question, RD and CD."""
+        return Message(
+            id=self.id,
+            flags=Flag.QR | (self.flags & (Flag.RD | Flag.CD)),
+            opcode=self.opcode,
+            questions=list(self.questions),
+        )
+
+    def _header_word(self) -> int:
+        if self.rcode > 0xF:
+            raise ValueError(f"rcode {self.rcode} needs EDNS")
+        return int(self.flags) | (self.opcode & 0xF) << 11 | self.rcode
+
+    def to_wire(self) -> bytes:
+        w = Writer()
+        w.u16(self.id)
+        w.u16(self._header_word())
+        sections = (self.answer, self.authority, self.additional)
+        for count in (len(self.questions), *(len(s) for s in sections)):
+            w.u16(count)
+        for q in self.questions:
+            q.to_wire(w)
+        for section in sections:
+            for rr in section:
+                rr.to_wire(w)
+        return w.getvalue()
+
+    @classmethod
+    def from_wire(cls, data: bytes) -> Message:
+        """Decode a whole message; raises :class:`WireError` if malformed."""
+        r = Reader(data)
+        if r.remaining() < HEADER_SIZE:
+            raise WireError(f"message shorter than the {HEADER_SIZE}-byte header")
+        msg = cls(id=r.u16())
+        word = r.u16()
+        msg.flags = Flag(word & _FLAG_MASK)
+        msg.opcode = (word >> 11) & 0xF
+        msg.rcode = word & 0xF
+        qd, an, ns, ar = r.u16(), r.u16(), r.u16(), r.u16()
+        msg.questions = [Question.from_wire(r) for _ in range(qd)]
+        for count, section in (
+            (an, msg.answer),
+            (ns, msg.authority),
+            (ar, msg.additional),
+        ):
+            for _ in range(count):
+                rr = ResourceRecord.from_wire(r)
+                if rr.ttl > MAX_TTL:
+                    # RFC 2181 section 8: treat TTLs with the top bit set as 0.
+                    rr = rr.with_ttl(0)
+                section.append(rr)
+        if r.remaining():
+            raise WireError(f"{r.remaining()} trailing bytes after the message")
+        return msg
