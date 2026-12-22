@@ -18,11 +18,14 @@ from the page cache this is cheaper than a thread hop per chunk.
 
 from __future__ import annotations
 
+import html
 import mimetypes
 import os
 import stat
+import time
 from pathlib import Path
 from typing import BinaryIO
+from urllib.parse import quote
 
 from .conditional import etag_for_stat, evaluate, if_range_holds, parse_range
 from .dates import format_http_date
@@ -53,6 +56,8 @@ class StaticFiles:
         *,
         index_files: tuple[str, ...] = ("index.html",),
         allow_hidden: bool = False,
+        listing: bool = False,
+        max_listing: int = 5000,
         cache_control: str | None = "public, max-age=60",
         chunk_size: int = 64 * 1024,
     ) -> None:
@@ -61,6 +66,8 @@ class StaticFiles:
             raise NotADirectoryError(str(self.root))
         self.index_files = index_files
         self.allow_hidden = allow_hidden
+        self.listing = listing
+        self.max_listing = max_listing
         self.cache_control = cache_control
         self.chunk_size = chunk_size
 
@@ -109,7 +116,63 @@ class StaticFiles:
                 continue
             if stat.S_ISREG(info.st_mode):
                 return self._file(request, index, info)
+        if self.listing:
+            return self._listing(request, directory)
         raise HttpError(404)
+
+    def _listing(self, request: Request, directory: Path) -> Response:
+        """An HTML index of ``directory``: folders first, then files.
+
+        Names are escaped for HTML and percent-encoded in links, and at
+        most ``max_listing`` entries are shown so a huge directory cannot
+        produce an unbounded page.
+        """
+        entries: list[tuple[bool, str, int, float]] = []
+        truncated = False
+        try:
+            with os.scandir(directory) as scan:
+                for entry in scan:
+                    if entry.name.startswith(".") and not self.allow_hidden:
+                        continue
+                    if len(entries) >= self.max_listing:
+                        truncated = True
+                        break
+                    try:
+                        info = entry.stat()
+                    except OSError:
+                        continue
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    entries.append((is_dir, entry.name, info.st_size, info.st_mtime))
+        except PermissionError:
+            raise HttpError(403) from None
+        entries.sort(key=lambda e: (not e[0], e[1].lower()))
+        title = html.escape(request.path)
+        rows = []
+        if request.path != "/":
+            rows.append('<tr><td><a href="../">../</a></td><td></td><td></td></tr>')
+        for is_dir, name, size, mtime in entries:
+            label = name + ("/" if is_dir else "")
+            href = quote(name) + ("/" if is_dir else "")
+            when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(mtime))
+            rows.append(
+                f'<tr><td><a href="{html.escape(href)}">{html.escape(label)}</a></td>'
+                f"<td>{'-' if is_dir else size}</td><td>{when}</td></tr>"
+            )
+        if truncated:
+            rows.append(
+                f"<tr><td colspan=3>(first {self.max_listing} entries)</td></tr>"
+            )
+        page = (
+            f"<!DOCTYPE html>\n<html><head><meta charset=utf-8>"
+            f"<title>Index of {title}</title></head><body>"
+            f"<h1>Index of {title}</h1><table>"
+            "<tr><th>Name</th><th>Size</th><th>Modified (UTC)</th></tr>"
+            + "".join(rows)
+            + "</table></body></html>\n"
+        )
+        response = Response.html(page)
+        response.headers.set("Cache-Control", "no-cache")
+        return response
 
     def _file(self, request: Request, path: Path, info: os.stat_result) -> Response:
         validators = [

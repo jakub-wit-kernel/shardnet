@@ -161,3 +161,40 @@ async def test_head_and_get_over_http(root: Path) -> None:
         assert r.body == b""
         r = await client.request(b"GET /missing HTTP/1.1\r\nHost: t\r\n\r\n")
         assert r.status == 404
+
+
+async def test_listing_is_off_by_default(root: Path) -> None:
+    assert await status_of(StaticFiles(root), "/empty/") == 404
+
+
+async def test_directory_listing(root: Path) -> None:
+    (root / "empty" / "<b>&.txt").write_text("x")
+    (root / "empty" / "sub").mkdir()
+    (root / "empty" / ".hidden").write_text("x")
+    page = (await StaticFiles(root, listing=True)(req("/empty/"))).body.decode()
+    assert "Index of /empty/" in page
+    assert '<a href="../">../</a>' in page
+    assert '<a href="%3Cb%3E%26.txt">&lt;b&gt;&amp;.txt</a>' in page
+    assert '<a href="sub/">sub/</a>' in page
+    assert page.index("sub/") < page.index("&lt;b&gt;")
+    assert ".hidden" not in page
+
+
+async def test_index_file_wins_over_listing(root: Path) -> None:
+    response = await StaticFiles(root, listing=True)(req("/docs/"))
+    assert await body_of(response) == b"docs index"
+
+
+async def test_listing_is_bounded(root: Path) -> None:
+    for i in range(5):
+        (root / "empty" / f"f{i}").write_text("x")
+    page = (await StaticFiles(root, listing=True, max_listing=3)(req("/empty/"))).body
+    assert page.count(b"<a href=") == 4  # three entries plus the parent link
+    assert b"(first 3 entries)" in page
+
+
+async def test_root_listing_has_no_parent_link(root: Path) -> None:
+    (root / "index.html").unlink(missing_ok=True)
+    page = (await StaticFiles(root, listing=True)(req("/"))).body
+    assert b'href="../"' not in page
+    assert b"hello.txt" in page
