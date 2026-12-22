@@ -12,7 +12,7 @@ parser accepts.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from typing import TypeAlias, Union
+from typing import TypeAlias, Union, overload
 
 __all__ = ["HeaderInput", "Headers", "parse_list"]
 
@@ -38,6 +38,10 @@ class Headers:
         else:
             self._items = [(str(k), str(v)) for k, v in items]
 
+    @overload
+    def get(self, name: str) -> str | None: ...
+    @overload
+    def get(self, name: str, default: str) -> str: ...
     def get(self, name: str, default: str | None = None) -> str | None:
         """The first value of ``name``, or ``default``."""
         key = name.lower()
