@@ -101,6 +101,16 @@ class Histogram:
         if other.max is not None and (self.max is None or other.max > self.max):
             self.max = other.max
 
+    def copy(self) -> Histogram:
+        """An independent histogram with the same samples."""
+        h = Histogram()
+        h._counts = dict(self._counts)
+        h.total = self.total
+        h.sum = self.sum
+        h.min = self.min
+        h.max = self.max
+        return h
+
     def reset(self) -> None:
         self._counts.clear()
         self.total = 0

@@ -152,3 +152,14 @@ def test_reset_and_repr() -> None:
 def test_not_hashable() -> None:
     with pytest.raises(TypeError):
         hash(Histogram())
+
+
+def test_copy_is_independent() -> None:
+    h = Histogram([1, 100, 10_000])
+    c = h.copy()
+    assert c == h
+    c.record(5)
+    h.record(7, count=2)
+    assert c.total == 4
+    assert h.total == 5
+    assert Histogram().copy() == Histogram()
