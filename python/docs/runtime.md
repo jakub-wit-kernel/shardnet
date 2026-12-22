@@ -35,13 +35,16 @@ one, waits for SIGINT or SIGTERM, and drains it:
 from shardnet.common.lifecycle import run_service
 from shardnet.runtime import Handler, RuntimeConfig, Supervisor
 
+
 class Upper(Handler):
     def on_data(self, conn, data):
         conn.send(bytes(data).upper())
         return len(data)
 
-await run_service(Supervisor(Upper(), RuntimeConfig(tcp_port=7000, workers=4)),
-                  drain=5.0)
+
+await run_service(
+    Supervisor(Upper(), RuntimeConfig(tcp_port=7000, workers=4)), drain=5.0
+)
 ```
 
 ## Writing a handler
@@ -71,7 +74,7 @@ class Lines(Handler):
         end = bytes(data).rfind(b"\n") + 1
         for line in bytes(data[:end]).splitlines():
             conn.send(line[::-1] + b"\n")
-        return end          # keep the partial line for next time
+        return end  # keep the partial line for next time
 ```
 
 Return `-1` (`handler.CLOSE`) to close the connection. An exception

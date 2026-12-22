@@ -142,7 +142,7 @@ from shardnet.dns import Server, StubResolver
 
 resolver = StubResolver([Server("127.0.0.1", 5353)], timeout=1.0, attempts=3)
 answer = await resolver.resolve("www.example.com", "AAAA")
-for rdata in answer:          # typed rdata: AAAA(address=IPv6Address(...))
+for rdata in answer:  # typed rdata: AAAA(address=IPv6Address(...))
     print(rdata.address, answer.ttl)
 ```
 

@@ -65,15 +65,18 @@ from shardnet.http.router import Router
 
 router = Router()
 
+
 @router.get("/users/{id:int}", name="user")
 async def user(request: Request) -> Response:
     return Response.json({"id": request.path_params["id"]})
 
+
 @router.post("/users")
 async def create(request: Request) -> Response:
-    data = await request.json()          # 415 / 400 on bad input
+    data = await request.json()  # 415 / 400 on bad input
     url = router.url_for("user", id=7)
     return Response.json(data, status=201, headers=[("Location", url)])
+
 
 app = chain(router, access_log(), request_id(), compression())
 server = HttpServer(app, "0.0.0.0", 8080, config=ServerConfig(max_requests=500))
@@ -154,10 +157,11 @@ hidden files and symlinks that leave the root.
 ```python
 from shardnet.http.websocket import WebSocket, websocket_route
 
+
 @router.get("/chat")
 @websocket_route(subprotocols=["chat.v1"], max_message=64 * 1024)
 async def chat(ws: WebSocket, request: Request) -> None:
-    async for message in ws:              # str or bytes
+    async for message in ws:  # str or bytes
         await ws.send(message)
 ```
 
