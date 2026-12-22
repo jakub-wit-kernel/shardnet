@@ -7,7 +7,7 @@ import random
 
 import pytest
 
-from shardnet.gateway.retry import Attempt, Backoff, Failure, may_retry
+from shardnet.gateway.retry import Attempt, Backoff, Failure, RetryBudget, may_retry
 
 
 @pytest.mark.parametrize("method", ["GET", "POST", "PATCH", "DELETE"])
@@ -48,3 +48,58 @@ def test_backoff_is_jittered_below_an_exponential_cap() -> None:
 
 def test_zero_base_disables_backoff() -> None:
     assert Backoff(base=0.0).delay(5) == 0.0
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 500.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_budget_allows_a_ratio_of_requests() -> None:
+    budget = RetryBudget(ratio=0.1, min_retries=0, window=10.0, clock=FakeClock())
+    for _ in range(100):
+        budget.record_request()
+    allowed = sum(budget.try_retry() for _ in range(50))
+    assert allowed == 10
+    assert budget.denied == 40
+    assert budget.status() == {"requests": 100, "retries": 10, "denied": 40}
+
+
+def test_budget_has_a_floor_for_quiet_upstreams() -> None:
+    budget = RetryBudget(ratio=0.1, min_retries=3, clock=FakeClock())
+    budget.record_request()
+    assert [budget.try_retry() for _ in range(4)] == [True, True, True, False]
+
+
+def test_budget_refills_as_the_window_slides() -> None:
+    clock = FakeClock()
+    budget = RetryBudget(ratio=0.5, min_retries=0, window=10.0, buckets=10, clock=clock)
+    for _ in range(10):
+        budget.record_request()
+    assert sum(budget.try_retry() for _ in range(10)) == 5
+    clock.now += 5
+    # Old requests still count, the retries too: nothing new is allowed.
+    assert not budget.try_retry()
+    for _ in range(10):
+        budget.record_request()
+    assert sum(budget.try_retry() for _ in range(10)) == 5
+    clock.now += 5.5
+    # The first batch and its retries have expired.
+    assert budget.status()["requests"] == 10
+    assert budget.status()["retries"] == 5
+    clock.now += 100
+    assert budget.status() == {"requests": 0, "retries": 0, "denied": 11}
+
+
+def test_zero_ratio_and_floor_disables_retries() -> None:
+    budget = RetryBudget(ratio=0.0, min_retries=0, clock=FakeClock())
+    budget.record_request()
+    assert not budget.try_retry()
+
+
+def test_invalid_budget() -> None:
+    with pytest.raises(ValueError, match="invalid retry budget"):
+        RetryBudget(window=0)
