@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 from collections.abc import Awaitable, Callable
 
 from shardnet.common.log import get_logger
@@ -76,7 +77,8 @@ class MetricsServer:
         return port
 
     @property
-    def sockets(self) -> list[object]:
+    def sockets(self) -> list[socket.socket]:
+        """The listening sockets, while serving."""
         return [] if self._server is None else list(self._server.sockets)
 
     async def start(self) -> None:
