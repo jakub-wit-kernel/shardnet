@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Literal
 
 from shardnet.common.config import duration_field, size_field
 
@@ -88,6 +89,18 @@ class KVConfig:
     maxclients: int = 10000
     # 1-10: how hard active expiry works to reclaim expired keys.
     active_expire_effort: int = 1
+    # Evict (or refuse writes) once the dataset estimate passes this; 0 = off.
+    maxmemory: int = size_field(0)
+    maxmemory_policy: Literal[
+        "noeviction",
+        "allkeys-lru",
+        "volatile-lru",
+        "allkeys-random",
+        "volatile-random",
+        "volatile-ttl",
+    ] = "noeviction"
+    # Keys sampled per database per eviction: more is closer to true LRU.
+    maxmemory_samples: int = 5
     # Close clients idle for this long; 0 disables.
     timeout: float = duration_field(0.0)
     # Largest bulk string a client may send.
@@ -107,6 +120,8 @@ class KVConfig:
             raise ValueError("hz must be between 1 and 500")
         if not 1 <= self.active_expire_effort <= 10:
             raise ValueError("active_expire_effort must be between 1 and 10")
+        if not 1 <= self.maxmemory_samples <= 64:
+            raise ValueError("maxmemory_samples must be between 1 and 64")
         if self.maxclients < 1:
             raise ValueError("maxclients must be at least 1")
         if self.proto_max_bulk_len < 1024 * 1024:

@@ -29,6 +29,7 @@ from .blocking import BlockingManager
 from .config import KVConfig
 from .db import Clock, Database, Keyspace, KeyspaceEvents
 from .errors import arity_error
+from .evict import Evictor
 from .expire import ActiveExpirer
 from .pubsub import PubSubHub
 from .registry import COMMANDS, CommandSpec
@@ -93,6 +94,7 @@ class Engine(KeyspaceEvents):
         self.pubsub = PubSubHub()
         self.blocking = BlockingManager(self)
         self.expirer = ActiveExpirer(self.keyspace)
+        self.evictor = Evictor(self.keyspace, self._evicted)
         # True while EXEC runs queued commands: blocking commands must not block.
         self.in_exec = False
         # (db, key) -> sessions WATCHing it.
@@ -143,6 +145,11 @@ class Engine(KeyspaceEvents):
                     "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this "
                     "context"
                 ),
+            )
+        if self.config.maxmemory and not self.free_memory() and "denyoom" in spec.flags:
+            return self._reject(
+                session,
+                ReplyError("OOM command not allowed when used memory > 'maxmemory'."),
             )
         if session.multi is not None and "tx" not in spec.flags:
             if "nomulti" in spec.flags:
@@ -206,6 +213,20 @@ class Engine(KeyspaceEvents):
     def propagate(self, db_index: int, commands: list[list[bytes]]) -> None:
         for sink in self.propagators:
             sink(db_index, commands)
+
+    # -- memory -------------------------------------------------------------
+
+    def free_memory(self) -> bool:
+        """Evict per policy until under maxmemory; False if still over."""
+        cfg = self.config
+        if not self.evictor.over_limit(cfg.maxmemory):
+            return True
+        return self.evictor.evict(
+            cfg.maxmemory, cfg.maxmemory_policy, cfg.maxmemory_samples
+        )
+
+    def _evicted(self, db: Database, key: bytes) -> None:
+        self.propagate(db.index, [[b"DEL", key]])
 
     # -- transactions -------------------------------------------------------
 
