@@ -161,7 +161,7 @@ wheel with no loss of precision.
 accept ──► OPEN ──── sn_conn_close() ────────► CLOSING ──(output flushed)──┐
             │  └──── peer FIN (peer_eof) ──(output flushed)────────────────┤
             │                                                              ▼
-            └──── error / HUP / idle / input limit / drain deadline ─────► DEAD ──(batch end)──► pool
+            └──── error / HUP / idle / input limit / drain deadline ─────► FINAL ──(on_close)──► DEAD ──(batch end)──► pool
 ```
 
 - **Peer half-close.** On FIN, reading stops, but queued output is still
@@ -173,6 +173,12 @@ accept ──► OPEN ──── sn_conn_close() ────────► C
 - **`on_close`** runs exactly once. It can run re-entrantly when
   `sn_conn_send` fails inside `on_data`. The object stays valid until the
   batch ends, so this is safe.
+- **`FINAL` guards `on_close`.** While `on_close` runs, the connection is
+  in `CONN_FINAL`: `sn_conn_send` returns `-EPIPE` and `sn_conn_close` does
+  nothing. Before this state existed, a handler that replied from
+  `on_close` on a reset socket got a send error, which closed the
+  connection again from inside `on_close` and recursed until the stack
+  overflowed. The `on_close_cannot_reenter_close` test covers it.
 
 ## 7. Graceful shutdown
 
@@ -213,6 +219,9 @@ the protocol's own answer to overload.
   above, so relative error stays under about 3%. Per-thread histograms are
   merged at the end.
 - **Warmup.** The warmup period is excluded from the results.
+- **Nearest-rank percentiles.** A percentile is the bucket holding the
+  sample of rank `ceil(p / 100 * n)`. Truncating the rank instead (the
+  original code did) reports p50 of {1, 2, 3} as 1.
 - **Coordinated omission.** Closed-loop generators slow down when the
   server slows down, so they under-report tail latency compared with an
   open-loop (fixed-rate) generator. Reported percentiles are for this
@@ -228,4 +237,5 @@ the protocol's own answer to overload.
 - **Hash-based balancing.** `SO_REUSEPORT` with an attached BPF program
   could steer connections by worker load.
 - **Open-loop load mode** for `snbench`, to measure without coordinated
-  omission.
+  omission. The Python load generator (`shardnet bench`, in `python/`)
+  has one; it measures latency from each request's intended send time.
