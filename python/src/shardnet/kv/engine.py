@@ -32,6 +32,7 @@ from .db import Clock, Database, Keyspace, KeyspaceEvents
 from .errors import arity_error
 from .evict import Evictor
 from .expire import ActiveExpirer
+from .persistence import Persistence
 from .pubsub import PubSubHub
 from .registry import COMMANDS, CommandSpec
 from .resp import ReplyError, SimpleString
@@ -102,6 +103,7 @@ class Engine(KeyspaceEvents):
         # (db, key) -> sessions WATCHing it.
         self.watchers: dict[tuple[int, bytes], set[Session]] = {}
         self._propagate_as: list[list[bytes]] | None = None
+        self.persistence: Persistence = Persistence(self)
 
     # -- sessions ---------------------------------------------------------
 
@@ -323,6 +325,7 @@ class Engine(KeyspaceEvents):
         effort = self.config.active_expire_effort
         budget = (0.25 + 0.05 * (effort - 1)) / self.config.hz
         self.expirer.cycle(budget, effort)
+        self.persistence.cron()
         for db in self.keyspace.dbs:
             # Finish table resizes that no write is driving forward.
             if db.data.is_rehashing:
@@ -375,12 +378,18 @@ class Engine(KeyspaceEvents):
 
     # -- keyspace events ----------------------------------------------------
 
+    def before_write(self, db: Database, key: bytes) -> None:
+        if self.persistence.jobs:
+            self.persistence.before_write(db.index, key)
+
     def modified(self, db: Database, key: bytes) -> None:
         if self.watchers:
             self._touch_watchers(db.index, key)
         self.blocking.signal(db.index, key)
 
     def flushed(self, db: Database) -> None:
+        if self.persistence.jobs:
+            self.persistence.flushed(db.index)
         for index, key in list(self.watchers):
             if index == db.index and db.exists(key):
                 self._touch_watchers(index, key)

@@ -4,8 +4,8 @@
 Field names follow Redis where the concept exists, so dashboards and
 client libraries that parse INFO keep working. ``INFO`` without
 arguments returns the default sections; ``all`` adds commandstats.
-Section providers are plain functions, and other modules (persistence)
-register their own through :data:`SECTIONS`.
+Each section is a plain function of the engine, listed in
+:data:`SECTIONS` in the order INFO prints them.
 """
 
 from __future__ import annotations
@@ -69,6 +69,10 @@ def _memory(e: Engine) -> Fields:
         ("maxmemory_human", _human(e.config.maxmemory)),
         ("maxmemory_policy", e.config.maxmemory_policy),
     ]
+
+
+def _persistence(e: Engine) -> Fields:
+    return e.persistence.info()
 
 
 def _stats(e: Engine) -> Fields:
@@ -137,6 +141,7 @@ SECTIONS: dict[str, Callable[[Engine], Fields]] = {
     "server": _server,
     "clients": _clients,
     "memory": _memory,
+    "persistence": _persistence,
     "stats": _stats,
     "replication": _replication,
     "cpu": _cpu,

@@ -33,6 +33,7 @@ __all__ = [
     "param_names",
     "parse_memory",
     "parse_output_limits",
+    "parse_save_points",
 ]
 
 _MEMORY_RE = re.compile(r"(\d+)([kmg]b?)?", re.IGNORECASE)
@@ -94,6 +95,20 @@ def parse_output_limits(text: str) -> dict[str, OutputLimit]:
     return limits
 
 
+def parse_save_points(text: str) -> list[tuple[int, int]]:
+    """Parse ``save``: pairs of ``<seconds> <changes>``; empty disables."""
+    words = text.split()
+    if len(words) % 2:
+        raise ValueError("save expects pairs of <seconds> <changes>")
+    try:
+        points = [(int(words[i]), int(words[i + 1])) for i in range(0, len(words), 2)]
+    except ValueError:
+        raise ValueError("save points must be integers") from None
+    if any(secs < 1 or changes < 1 for secs, changes in points):
+        raise ValueError("save points must be positive")
+    return points
+
+
 @dataclass(slots=True)
 class KVConfig:
     """All kv server settings. Mutable: CONFIG SET changes it at run time."""
@@ -125,8 +140,16 @@ class KVConfig:
     proto_max_bulk_len: int = size_field(512 * 1024 * 1024)
     # Per client class: hard limit, soft limit, seconds over the soft limit.
     client_output_buffer_limit: str = "normal 0 0 0 pubsub 32mb 8mb 60"
+    # Where snapshot and append-only files live.
+    dir: str = "."
+    dbfilename: str = "dump.snkv"
+    # "<seconds> <changes> ...": BGSAVE when that many changes are that old.
+    save: str = ""
     output_limits: dict[str, OutputLimit] = field(
         default_factory=dict, init=False, repr=False
+    )
+    save_points: list[tuple[int, int]] = field(
+        default_factory=list, init=False, repr=False
     )
 
     def __post_init__(self) -> None:
@@ -144,11 +167,14 @@ class KVConfig:
             raise ValueError("maxclients must be at least 1")
         if self.proto_max_bulk_len < 1024 * 1024:
             raise ValueError("proto_max_bulk_len must be at least 1MiB")
+        if not self.dbfilename or "/" in self.dbfilename:
+            raise ValueError("dbfilename can't be a path, just a filename")
         self.output_limits = parse_output_limits(self.client_output_buffer_limit)
+        self.save_points = parse_save_points(self.save)
 
 
 # Settings that only take effect at startup.
-_IMMUTABLE = frozenset({"host", "port", "databases"})
+_IMMUTABLE = frozenset({"host", "port", "databases", "dir"})
 _RENAMED = {"host": "bind"}
 
 
