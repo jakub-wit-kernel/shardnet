@@ -20,6 +20,11 @@ and exposes exactly what the server needs on top of mapping operations:
   and in the new one afterwards, which keeps lookups to a single probe.
 * :meth:`random_key` and :meth:`sample` pick random buckets, the
   primitive behind RANDOMKEY, approximate-LRU eviction and active expiry.
+
+Lookups cost one dict probe whatever the bucket size, so the load factor
+only sets the SCAN granularity (entries returned per bucket) and memory
+overhead. The keyspace uses 1, like Redis; hash and set values use a
+higher one so a small hash is a single small dict, not dozens.
 """
 
 from __future__ import annotations
@@ -35,6 +40,9 @@ V = TypeVar("V")
 D = TypeVar("D")
 
 _MIN_SIZE: Final = 4
+# Container tables share one generator; seeding a Random per hash or set
+# would cost more than the container itself.
+_SHARED_RNG: Final = random.Random()  # noqa: S311
 _MASK64: Final = (1 << 64) - 1
 _REV8: Final = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
 
@@ -49,8 +57,8 @@ def _next_cursor(v: int, mask: int) -> int:
     return _rev64((_rev64(v) + 1) & _MASK64)
 
 
-def _size_for(n: int) -> int:
-    size = _MIN_SIZE
+def _size_for(n: int, minimum: int) -> int:
+    size = minimum
     while size < n:
         size <<= 1
     return size
@@ -59,12 +67,15 @@ def _size_for(n: int) -> int:
 class ScanTable(Generic[V]):
     """A ``bytes``-keyed mapping with SCAN, random keys and sampling."""
 
-    __slots__ = ("_len", "_new", "_old", "_rehash_idx", "_rng")
+    __slots__ = ("_len", "_load", "_min", "_new", "_old", "_rehash_idx", "_rng")
 
-    def __init__(self, rng: random.Random | None = None) -> None:
-        # Sampling needs speed, not unpredictability.
-        self._rng = rng if rng is not None else random.Random()  # noqa: S311
-        self._old: list[dict[bytes, V] | None] = [None] * _MIN_SIZE
+    def __init__(self, rng: random.Random | None = None, *, load: int = 1) -> None:
+        if load < 1:
+            raise ValueError("load factor must be at least 1")
+        self._rng = rng if rng is not None else _SHARED_RNG
+        self._load = load
+        self._min = 1 if load > 1 else _MIN_SIZE
+        self._old: list[dict[bytes, V] | None] = [None] * self._min
         # While rehashing, _new is the target array and buckets of _old
         # below _rehash_idx have been moved into it.
         self._new: list[dict[bytes, V] | None] | None = None
@@ -159,7 +170,7 @@ class ScanTable(Generic[V]):
         self.pop(key)
 
     def clear(self) -> None:
-        self._old = [None] * _MIN_SIZE
+        self._old = [None] * self._min
         self._new = None
         self._rehash_idx = 0
         self._len = 0
@@ -178,6 +189,17 @@ class ScanTable(Generic[V]):
         """A snapshot of the keys, safe to hold while the table changes."""
         return [k for b in self._buckets() for k in b]
 
+    def peek(self, count: int) -> list[tuple[bytes, V]]:
+        """Up to ``count`` entries from the first buckets: cheap, not random."""
+        out: list[tuple[bytes, V]] = []
+        for table in (self._old, self._new):
+            for bucket in table or ():
+                if bucket is not None:
+                    out.extend(bucket.items())
+                    if len(out) >= count:
+                        return out[:count]
+        return out
+
     def values(self) -> list[V]:
         """A snapshot of the values, safe to hold while the table changes."""
         return [v for b in self._buckets() for v in b.values()]
@@ -187,17 +209,17 @@ class ScanTable(Generic[V]):
         return [kv for b in self._buckets() for kv in b.items()]
 
     def _check_size(self) -> None:
-        # Grow at load factor 1, shrink below 1/8; one resize at a time.
+        # Grow past the load factor, shrink below 1/8 of it; one at a time.
         if self._new is not None:
             return
-        size = len(self._old)
-        if self._len > size:
-            self._start_resize(self._len * 2)
-        elif size > _MIN_SIZE and self._len * 8 < size:
-            self._start_resize(self._len)
+        capacity = len(self._old) * self._load
+        if self._len > capacity:
+            self._start_resize(self._len * 2 // self._load)
+        elif len(self._old) > self._min and self._len * 8 < capacity:
+            self._start_resize(self._len // self._load)
 
     def _start_resize(self, target: int) -> None:
-        size = _size_for(target)
+        size = _size_for(target, self._min)
         if size == len(self._old):
             return
         self._new = [None] * size

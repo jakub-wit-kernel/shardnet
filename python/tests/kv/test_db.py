@@ -5,6 +5,7 @@ from collections import deque
 
 import pytest
 
+from shardnet.kv.containers import HashValue, SetValue
 from shardnet.kv.db import (
     Database,
     Keyspace,
@@ -49,13 +50,8 @@ def test_set_get_and_type_check(keyspace: Keyspace) -> None:
 
 
 def test_type_names() -> None:
-    assert [type_name(v) for v in (b"", deque(), {}, set(), ZSet())] == [
-        "string",
-        "list",
-        "hash",
-        "set",
-        "zset",
-    ]
+    values = (b"", deque(), HashValue(), SetValue(), ZSet())
+    assert [type_name(v) for v in values] == ["string", "list", "hash", "set", "zset"]
 
 
 def test_lazy_expiry(keyspace: Keyspace, clock: ManualClock) -> None:
@@ -138,13 +134,15 @@ def test_memory_accounting_tracks_changes(keyspace: Keyspace) -> None:
 
 
 def test_estimate_grows_with_size() -> None:
-    small = estimate_memory(b"k", {b"f": b"v"})
-    large = estimate_memory(b"k", {b"f%d" % i: b"v" * 10 for i in range(100)})
+    small = estimate_memory(b"k", HashValue([(b"f", b"v")]))
+    large = estimate_memory(
+        b"k", HashValue((b"f%d" % i, b"v" * 10) for i in range(100))
+    )
     assert large > 50 * small
     zs = ZSet()
     zs.set(b"m", 1.0)
-    assert estimate_memory(b"k", zs) > estimate_memory(b"k", {b"m"})
-    assert estimate_memory(b"k", set()) < estimate_memory(b"k", {b"m"})
+    assert estimate_memory(b"k", zs) > estimate_memory(b"k", SetValue([b"m"]))
+    assert estimate_memory(b"k", SetValue()) < estimate_memory(b"k", SetValue([b"m"]))
 
 
 def test_random_key_skips_expired(keyspace: Keyspace, clock: ManualClock) -> None:
@@ -160,7 +158,7 @@ def test_random_key_skips_expired(keyspace: Keyspace, clock: ManualClock) -> Non
 
 def test_delete_if_empty(keyspace: Keyspace) -> None:
     db = keyspace.dbs[0]
-    s: set[bytes] = {b"a"}
+    s = SetValue([b"a"])
     db.set(b"s", s)
     db.delete_if_empty(b"s", s)
     assert db.exists(b"s")

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The keyspace: numbered databases of typed values with expiry.
 
-Values are plain Python containers, one type per Redis type: ``bytes``
-(string), ``deque`` (list), ``dict`` (hash), ``set`` (set) and
+There is one Python type per Redis type: ``bytes`` (string), ``deque``
+(list), :class:`~shardnet.kv.containers.HashValue` (hash),
+:class:`~shardnet.kv.containers.SetValue` (set) and
 :class:`~shardnet.kv.zset.ZSet` (sorted set). Each key maps to an
 :class:`Entry` that adds the bookkeeping eviction needs: a last-access
 time for approximate LRU and the entry's estimated memory.
@@ -31,8 +32,10 @@ import random
 import sys
 import time
 from collections import deque
+from collections.abc import Iterable, Sized
 from typing import Any, Final, Protocol, TypeVar
 
+from .containers import HashValue, SetValue
 from .errors import WRONGTYPE
 from .resp import ReplyError
 from .table import ScanTable
@@ -50,14 +53,14 @@ __all__ = [
     "type_name",
 ]
 
-Value = bytes | deque[bytes] | dict[bytes, bytes] | set[bytes] | ZSet
+Value = bytes | deque[bytes] | HashValue | SetValue | ZSet
 T = TypeVar("T")
 
 _TYPE_NAMES: Final[dict[type[Any], str]] = {
     bytes: "string",
     deque: "list",
-    dict: "hash",
-    set: "set",
+    HashValue: "hash",
+    SetValue: "set",
     ZSet: "zset",
 }
 
@@ -102,7 +105,7 @@ _SKIPNODE: Final = 96 + 2 * _POINTER
 _SAMPLES: Final = 5
 
 
-def _avg_len(items: Any) -> float:
+def _avg_len(items: Iterable[Sized]) -> float:
     sample = list(itertools.islice(items, _SAMPLES))
     return sum(len(x) for x in sample) / len(sample) if sample else 0.0
 
@@ -117,12 +120,19 @@ def estimate_memory(key: bytes, value: Value) -> int:
         return base
     if isinstance(value, deque):
         per = _POINTER + _BYTES + _avg_len(value)
-    elif isinstance(value, dict):
-        per = _SLOT + 2 * _BYTES + _avg_len(value) + _avg_len(value.values())
-    elif isinstance(value, set):
-        per = _SLOT + _BYTES + _avg_len(value)
+    elif isinstance(value, HashValue):
+        sample = value.peek(_SAMPLES)
+        per = (
+            _SLOT
+            + 2 * _BYTES
+            + _avg_len(f for f, _ in sample)
+            + _avg_len(v for _, v in sample)
+        )
+    elif isinstance(value, SetValue):
+        per = _SLOT + _BYTES + _avg_len(m for m, _ in value.peek(_SAMPLES))
     else:
-        per = _SLOT + _BYTES + _FLOAT + _SKIPNODE + _avg_len(value.scores)
+        sample_z = value.scores.peek(_SAMPLES)
+        per = _SLOT + _BYTES + _FLOAT + _SKIPNODE + _avg_len(m for m, _ in sample_z)
     return base + int(n * per)
 
 

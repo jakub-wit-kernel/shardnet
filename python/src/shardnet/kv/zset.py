@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The sorted set value: a member-to-score dict plus a skip list.
+"""The sorted set value: a member-to-score table plus a skip list.
 
-The dict answers ZSCORE and membership in O(1); the skip list keeps the
-(score, member) order for ranges and ranks. Every mutation goes through
-this class so the two halves can never disagree.
+The member table answers ZSCORE and membership in O(1) and gives ZSCAN
+a resumable cursor; the skip list keeps the (score, member) order for
+ranges and ranks. Every mutation goes through this class so the two
+halves can never disagree.
 """
 
 from __future__ import annotations
@@ -11,7 +12,9 @@ from __future__ import annotations
 import random
 from collections.abc import Iterator
 
+from .containers import CONTAINER_LOAD
 from .skiplist import SkipList, SkipNode
+from .table import ScanTable
 
 __all__ = ["ZSet"]
 
@@ -22,7 +25,7 @@ class ZSet:
     __slots__ = ("scores", "sl")
 
     def __init__(self, rng: random.Random | None = None) -> None:
-        self.scores: dict[bytes, float] = {}
+        self.scores: ScanTable[float] = ScanTable(load=CONTAINER_LOAD)
         self.sl = SkipList(rng)
 
     def __len__(self) -> int:
@@ -64,8 +67,8 @@ class ZSet:
         return self.sl.rank(score, member) - 1
 
     def forget(self, node: SkipNode) -> None:
-        """Drop ``node``'s member from the dict after a skip list range delete."""
-        del self.scores[node.member]
+        """Drop ``node``'s member from the table after a skip list range delete."""
+        self.scores.pop(node.member)
 
     def items(self) -> list[tuple[bytes, float]]:
         """(member, score) pairs in ascending order."""

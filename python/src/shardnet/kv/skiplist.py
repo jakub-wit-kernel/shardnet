@@ -33,6 +33,9 @@ __all__ = [
 
 MAX_LEVEL: Final = 32
 _P: Final = 0.25
+# Level draws need speed, not unpredictability, and one generator serves
+# every sorted set.
+_SHARED_RNG: Final = random.Random()  # noqa: S311
 
 
 class SkipNode:
@@ -125,8 +128,7 @@ class SkipList:
     __slots__ = ("_rng", "header", "length", "level", "tail")
 
     def __init__(self, rng: random.Random | None = None) -> None:
-        # Level draws need speed, not unpredictability.
-        self._rng = rng if rng is not None else random.Random()  # noqa: S311
+        self._rng = rng if rng is not None else _SHARED_RNG
         self.header = SkipNode(MAX_LEVEL, 0.0, b"")
         self.tail: SkipNode | None = None
         self.length = 0

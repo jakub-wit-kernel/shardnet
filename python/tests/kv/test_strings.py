@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from shardnet.kv.commands.strings import format_human
+from shardnet.kv.containers import HashValue, SetValue
 
 from .conftest import Harness, ManualClock
 
@@ -83,13 +84,13 @@ def test_set_expiry_options(h: Harness, clock: ManualClock) -> None:
 
 
 def test_set_with_get_on_wrong_type(h: Harness) -> None:
-    h.session.db.set(b"h", {b"f": b"v"})
+    h.session.db.set(b"h", HashValue([(b"f", b"v")]))
     assert h.err("SET", "h", "v", "GET") == WRONGTYPE
     assert h("SET", "h", "v") == b"OK"
 
 
 def test_get_wrongtype(h: Harness) -> None:
-    h.session.db.set(b"s", {b"m"})
+    h.session.db.set(b"s", SetValue([b"m"]))
     for cmd in (("GET", "s"), ("APPEND", "s", "x"), ("INCR", "s"), ("STRLEN", "s")):
         assert h.err(*cmd) == WRONGTYPE
 
@@ -107,7 +108,7 @@ def test_setnx_setex_psetex_getset(h: Harness, clock: ManualClock) -> None:
 
 def test_mget_mset_msetnx(h: Harness) -> None:
     assert h("MSET", "a", "1", "b", "2") == b"OK"
-    h.session.db.set(b"l", {b"x"})
+    h.session.db.set(b"l", SetValue([b"x"]))
     assert h("MGET", "a", "b", "c", "l") == [b"1", b"2", None, None]
     assert (
         h.err("MSET", "a", "1", "b")
@@ -219,7 +220,7 @@ def test_getdel(h: Harness) -> None:
     h("SET", "k", "v")
     assert h("GETDEL", "k") == b"v"
     assert h("GETDEL", "k") is None
-    h.session.db.set(b"h", {b"f": b"v"})
+    h.session.db.set(b"h", HashValue([(b"f", b"v")]))
     assert h.err("GETDEL", "h") == WRONGTYPE
 
 

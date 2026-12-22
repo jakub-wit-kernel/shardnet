@@ -145,3 +145,31 @@ def test_clear() -> None:
     assert len(table) == 0
     assert not table
     assert b"a" not in table
+
+
+def test_load_factor_keeps_small_tables_in_one_bucket() -> None:
+    table: ScanTable[int] = ScanTable(load=16)
+    for i in range(16):
+        table[b"%d" % i] = i
+    assert table.bucket_count == 1
+    table[b"more"] = 0
+    table.rehash_for(1.0)
+    assert table.bucket_count == 2
+    for i in range(16):
+        del table[b"%d" % i]
+    table.rehash_for(1.0)
+    assert table.bucket_count == 1
+    assert full_scan(table) == [b"more"]
+    with pytest.raises(ValueError, match="load factor"):
+        ScanTable(load=0)
+
+
+def test_peek_is_bounded() -> None:
+    table: ScanTable[int] = ScanTable()
+    assert table.peek(3) == []
+    for i in range(10):
+        table[b"%d" % i] = i
+    peeked = table.peek(3)
+    assert len(peeked) == 3
+    assert all(table[k] == v for k, v in peeked)
+    assert len(table.peek(100)) == 10
