@@ -29,6 +29,11 @@ outside CNAME www.example.org.
 into-sub CNAME www.sub
 loop1   CNAME loop2
 loop2   CNAME loop1
+@       MX  10 mail
+@       MX  20 mx.example.net.
+mail    A   192.0.2.25
+mail    AAAA 2001:db8::25
+_sip._udp SRV 0 0 5060 www
 """
 
 SUB = """\
@@ -350,3 +355,28 @@ def test_apex_ns_is_an_answer_not_a_referral(deleg: Authority) -> None:
     resp = ask(deleg, "example.com.", RRType.NS)
     assert Flag.AA in resp.flags
     assert [rr.rrtype for rr in resp.answer] == [RRType.NS]
+
+
+def test_mx_answer_adds_in_zone_addresses(authority: Authority) -> None:
+    resp = ask(authority, "example.com.", RRType.MX)
+    assert len(resp.answer) == 2
+    assert [rr.to_text() for rr in resp.additional] == [
+        "mail.example.com.\t3600\tIN\tA\t192.0.2.25",
+        "mail.example.com.\t3600\tIN\tAAAA\t2001:db8::25",
+    ]
+
+
+def test_srv_and_ns_answers_add_addresses(authority: Authority) -> None:
+    srv = ask(authority, "_sip._udp.example.com.", RRType.SRV)
+    assert [rr.name.to_text() for rr in srv.additional] == ["www.example.com."] * 2
+    ns = ask(authority, "example.com.", RRType.NS)
+    assert [rr.to_text() for rr in ns.additional] == [
+        "ns1.example.com.\t3600\tIN\tA\t192.0.2.53"
+    ]
+
+
+def test_additional_records_are_not_repeated() -> None:
+    zone = ZONE + "@ MX 30 mail\n@ MX 40 MAIL\n"
+    resp = ask(Authority([make_zone(zone)]), "example.com.", RRType.MX)
+    assert len(resp.answer) == 4
+    assert [rr.rrtype for rr in resp.additional] == [RRType.A, RRType.AAAA]

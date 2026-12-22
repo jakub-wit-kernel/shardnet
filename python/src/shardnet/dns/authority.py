@@ -14,6 +14,9 @@ CNAMEs are followed within the zone, so one response carries the whole
 chain when this server can supply it (RFC 1034 section 3.6.2). The rcode
 then describes the last name in the chain (RFC 6604).
 
+Answers of NS, MX and SRV records come with the in-zone addresses of
+the hosts they name, saving the client a round trip.
+
 Below a zone cut the server is not authoritative: it returns a referral
 (the child's NS records plus glue, without AA) instead of an answer.
 
@@ -29,7 +32,7 @@ from collections.abc import Iterable, Mapping
 from .constants import Flag, Rcode, RRType
 from .message import Message, Question, ResourceRecord
 from .name import Name
-from .rdata import CNAME, NS, SOA
+from .rdata import CNAME, MX, NS, SOA, SRV, Rdata
 from .zone import RRset, Zone
 
 __all__ = ["MAX_CNAME_CHAIN", "Authority"]
@@ -80,6 +83,17 @@ class Authority:
         response.flags |= Flag.AA
         _Lookup(self, zone, response).run(question)
         return response
+
+
+def _additional_target(rdata: Rdata) -> Name | None:
+    """The host name whose addresses make a useful additional section."""
+    if isinstance(rdata, NS):
+        return rdata.target
+    if isinstance(rdata, MX):
+        return rdata.exchange
+    if isinstance(rdata, SRV):
+        return rdata.target
+    return None
 
 
 class _Lookup:
@@ -150,6 +164,10 @@ class _Lookup:
         rrset = node.get(qtype)
         if rrset is not None:
             self.response.answer += rrset.records(owner)
+            for rdata in rrset.rdatas:
+                target = _additional_target(rdata)
+                if target is not None:
+                    self.add_addresses(target)
             return None
         cname = node.get(RRType.CNAME)
         if cname is not None:
