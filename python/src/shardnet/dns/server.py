@@ -11,7 +11,9 @@ cannot be made to bounce packets at each other), and sizes the reply
 for the transport: 512 bytes over plain UDP, the client's advertised
 EDNS size (clamped to ours) with EDNS, and 64 KiB over TCP.
 
-UDP and TCP listen on the same port, as clients expect.
+UDP and TCP listen on the same port, as clients expect. An optional
+:class:`.ratelimit.RateLimiter` caps UDP responses per client network
+to blunt reflection attacks.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from shardnet.common.netutil import bind_tcp, bind_udp
 from .constants import Flag, Opcode, Rcode, RRType, rcode_to_text
 from .errors import WireError
 from .message import HEADER_SIZE, Edns, Message
+from .ratelimit import RateLimiter
 
 __all__ = [
     "DEFAULT_UDP_PAYLOAD",
@@ -46,6 +49,19 @@ MIN_UDP_PAYLOAD = 512
 # The DNS flag day 2020 recommendation: avoids IP fragmentation everywhere.
 DEFAULT_UDP_PAYLOAD = 1232
 MAX_TCP_MESSAGE = 0xFFFF
+
+
+def _truncated_reply(data: bytes) -> bytes | None:
+    """An empty TC response to a query, or None if it is not one."""
+    try:
+        query = Message.from_wire(data)
+    except WireError:
+        return None
+    if Flag.QR in query.flags:
+        return None
+    response = query.make_response()
+    response.flags |= Flag.TC
+    return response.to_wire()
 
 
 class QueryHandler(Protocol):
@@ -128,6 +144,7 @@ class ServerStats:
     truncated: int = 0
     unanswered: int = 0
     dropped: int = 0
+    rate_limited: int = 0
     rcodes: Counter[str] = field(default_factory=Counter)
 
     def record(self, tcp: bool, reply: bytes | None) -> None:
@@ -150,6 +167,7 @@ class ServerStats:
             "truncated": self.truncated,
             "unanswered": self.unanswered,
             "dropped": self.dropped,
+            "rate_limited": self.rate_limited,
             "rcodes": dict(sorted(self.rcodes.items())),
         }
 
@@ -190,6 +208,8 @@ class DnsServer:
         max_pending: int = 1024,
         max_connections: int = 256,
         tcp_idle_timeout: float = 10.0,
+        rate_limiter: RateLimiter | None = None,
+        slip: int = 2,
     ) -> None:
         self.handler = handler
         self.host = host
@@ -198,6 +218,8 @@ class DnsServer:
         self.max_pending = max_pending
         self.max_connections = max_connections
         self.tcp_idle_timeout = tcp_idle_timeout
+        self.rate_limiter = rate_limiter
+        self.slip = slip
         self.stats = ServerStats()
         self._udp: _UdpProtocol | None = None
         self._tcp: asyncio.Server | None = None
@@ -237,7 +259,23 @@ class DnsServer:
         if not self._accepting or len(self._pending) >= self.max_pending:
             self.stats.dropped += 1
             return
+        if self.rate_limiter is not None and not self.rate_limiter.allow(str(addr[0])):
+            self.stats.rate_limited += 1
+            # "Slip": answer every slip-th limited query with an empty
+            # truncated reply. A real client retries over TCP, which is not
+            # limited; a reflection victim gets a tiny packet at most.
+            if self.slip and self.stats.rate_limited % self.slip == 0:
+                reply = _truncated_reply(data)
+                if reply is not None:
+                    self._send(reply, addr)
+            return
         self._track(self._udp_query(data, addr))
+
+    def _send(self, reply: bytes, addr: tuple[str | int, ...]) -> None:
+        transport = None if self._udp is None else self._udp.transport
+        if transport is not None and not transport.is_closing():
+            with contextlib.suppress(OSError):
+                transport.sendto(reply, addr)
 
     def _track(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.ensure_future(coro)
@@ -249,10 +287,8 @@ class DnsServer:
             self.handler, data, tcp=False, udp_payload=self.udp_payload
         )
         self.stats.record(False, reply)
-        transport = None if self._udp is None else self._udp.transport
-        if reply is not None and transport is not None and not transport.is_closing():
-            with contextlib.suppress(OSError):
-                transport.sendto(reply, addr)
+        if reply is not None:
+            self._send(reply, addr)
 
     async def _tcp_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter

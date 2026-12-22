@@ -358,5 +358,6 @@ async def test_stats_count_queries_rcodes_and_truncation(server: DnsServer) -> N
         "truncated": 1,
         "unanswered": 1,
         "dropped": 0,
+        "rate_limited": 0,
         "rcodes": {"NOERROR": 3, "NXDOMAIN": 1, "REFUSED": 1},
     }
