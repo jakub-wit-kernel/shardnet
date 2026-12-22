@@ -104,6 +104,7 @@ class HttpConnection(asyncio.Protocol):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.Transport, transport)
+        _set_nodelay(self._transport)
         peer = self._transport.get_extra_info("peername")
         self.peer = (peer[0], peer[1]) if isinstance(peer, tuple) else None
         self._server.connections.add(self)
@@ -411,14 +412,16 @@ class HttpConnection(asyncio.Protocol):
             headers.set("Connection", "close")
         elif request.version < (1, 1):
             headers.set("Connection", "keep-alive")
-        self._write(encode_response_head(status, headers))
+        head_bytes = encode_response_head(status, headers)
         if stream is None:
-            if send_body and response.body:
-                self._write(response.body)
+            # One write for head and body: one segment for small responses.
+            self._write(head_bytes + response.body if send_body else head_bytes)
         elif send_body:
+            self._write(head_bytes)
             if not await self._write_stream(stream, length, request.version):
                 return False
         else:
+            self._write(head_bytes)
             await _close_stream(stream)
         await self._drain()
         return keep_alive
@@ -488,6 +491,20 @@ class HttpConnection(asyncio.Protocol):
     def _abort(self) -> None:
         if self._transport is not None:
             self._transport.abort()
+
+
+def _set_nodelay(transport: asyncio.Transport) -> None:
+    """Disable Nagle's algorithm on an accepted TCP socket.
+
+    asyncio does this only for sockets whose ``proto`` is IPPROTO_TCP,
+    and sockets accepted from a listener created as ``socket(AF_INET,
+    SOCK_STREAM)`` report 0. Without it a response written in two parts
+    waits for the client's delayed ACK, adding about 40 ms per request.
+    """
+    sock = transport.get_extra_info("socket")
+    if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 def _declared_length(headers: Headers) -> int:

@@ -310,3 +310,21 @@ async def test_large_unread_body_closes() -> None:
         )
         data = await client.read_eof()
         assert data.startswith(b"HTTP/1.1 200 OK")
+
+
+async def test_keep_alive_round_trips_are_not_delayed_by_nagle() -> None:
+    # With Nagle's algorithm on, every response written in two segments
+    # waits for the client's delayed ACK (about 40 ms): 50 requests would
+    # take two seconds.
+    async def handler(request: Request) -> Response:
+        async def gen() -> AsyncIterator[bytes]:
+            yield b"x"
+
+        return Response.streaming(gen())
+
+    async with serve(handler) as (_server, client):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        for _ in range(50):
+            assert (await client.request(get())).body == b"x"
+        assert loop.time() - start < 1.0
