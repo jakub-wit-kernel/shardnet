@@ -4,12 +4,13 @@
 Besides echoing, workers obey a few test commands sent as a whole TCP
 read: ``pid`` answers with the worker's pid, ``cpus`` with its pid and
 the CPUs it may run on (``pid:cpu,cpu``), ``crash`` exits the worker
-process with status 3, ``hang`` blocks its loop for good (so it ignores
-stop requests), and ``blast`` queues 4 MiB of output.
+process with status 3, ``hang`` answers ``hanging`` and then blocks its
+loop for good (so it ignores stop requests), and ``blast`` queues 4 MiB of output.
 
 Prints a JSON line with the ports and worker pids once ready, and a JSON
-line with the aggregate stats on the way out. Exits 1 if every worker
-was given up as crash-looping.
+line with the aggregate stats on the way out. SIGHUP recycles the
+workers and prints a JSON line with the new pids (or the error). Exits 1
+if every worker was given up as crash-looping.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -28,7 +30,7 @@ from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.connection import Connection
 from shardnet.runtime.echo import EchoHandler
 from shardnet.runtime.stats import aggregate
-from shardnet.runtime.supervisor import RestartPolicy, Supervisor
+from shardnet.runtime.supervisor import RestartPolicy, Supervisor, WorkerStartError
 
 
 class TestHandler(EchoHandler):
@@ -46,6 +48,9 @@ class TestHandler(EchoHandler):
         elif cmd == b"crash":
             os._exit(3)
         elif cmd == b"hang":
+            # The transport writes straight away when it can, so the reply
+            # leaves before the loop stops.
+            conn.send(b"hanging")
             time.sleep(3600)
         elif cmd == b"blast":
             conn.send(b"b" * (4 << 20))
@@ -73,7 +78,23 @@ async def main(args: argparse.Namespace) -> int:
     stop = ShutdownSignal()
     failed = False
 
+    recycles: set[asyncio.Task[None]] = set()
+
+    async def recycle() -> None:
+        try:
+            await sup.recycle(args.recycle_drain)
+        except (WorkerStartError, RuntimeError) as e:
+            print(json.dumps({"error": str(e)}), flush=True)
+            return
+        print(json.dumps({"pids": [w.pid for w in sup.workers()]}), flush=True)
+
+    def on_hangup() -> None:
+        task = asyncio.ensure_future(recycle())
+        recycles.add(task)
+        task.add_done_callback(recycles.discard)
+
     async def on_ready() -> None:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, on_hangup)
         pids = [w.pid for w in sup.workers()]
         print(json.dumps({"tcp_port": sup.tcp_port, "pids": pids}), flush=True)
 
@@ -102,4 +123,5 @@ if __name__ == "__main__":
     parser.add_argument("--max-restarts", type=int, default=5)
     parser.add_argument("--log-level", default="info")
     parser.add_argument("--pin-cpus", action="store_true")
+    parser.add_argument("--recycle-drain", type=float, default=None)
     sys.exit(asyncio.run(main(parser.parse_args())))

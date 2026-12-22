@@ -20,6 +20,11 @@ The supervisor:
   ``window`` seconds (a crash loop); when every slot has given up,
   :meth:`Supervisor.wait_failed` returns;
 - optionally pins worker ``i`` to the ``i``-th allowed CPU;
+- recycles workers on request (:meth:`Supervisor.recycle`): each slot
+  gets a fresh process, which joins the reuseport group before the old
+  one drains, so the port is never without a listener (connections
+  queued at the old process when it stops listening are still reset,
+  as on SIGTERM, unless ``net.ipv4.tcp_migrate_req`` is enabled);
 - stops gracefully: every worker drains for ``drain`` seconds and then
   force-closes its connections itself; a worker still alive
   ``kill_grace`` seconds after that is killed.
@@ -122,6 +127,8 @@ class _Slot:
         self.crashes: deque[float] = deque()
         self.restarts = 0
         self.given_up = False
+        self.successor: _Slot | None = None
+        """Set when recycling replaced this process; its totals move there."""
 
     @property
     def alive(self) -> bool:
@@ -155,6 +162,8 @@ class Supervisor:
         self._report_interval = report_interval
         self._pin_cpus = pin_cpus
         self._slots: list[_Slot] = []
+        self._retiring: list[_Slot] = []
+        self._recycling = asyncio.Lock()
         self._ports: tuple[int | None, int | None] = (None, None)
         self._close_in_child: list[socket.socket | int] = []
         self._seq = 0
@@ -242,7 +251,7 @@ class Supervisor:
         seconds is represented by its last report.
         """
         waits: list[asyncio.Future[None]] = []
-        for slot in self._slots:
+        for slot in (*self._slots, *self._retiring):
             if slot.channel is None or not slot.ready.done():
                 continue
             self._seq += 1
@@ -255,10 +264,18 @@ class Supervisor:
             waits.append(fut)
         if waits:
             await asyncio.wait(waits, timeout=within)
-        for slot in self._slots:
+        reports = []
+        for slot in (*self._slots, *self._retiring):
             for seq in [n for n, f in slot.pending.items() if f in waits]:
                 del slot.pending[seq]
-        return [slot.retired + slot.last for slot in self._slots]
+        for slot in self._slots:
+            report = slot.retired + slot.last
+            # A process being recycled still serves its old connections.
+            for old in self._retiring:
+                if old.successor is slot:
+                    report = report + old.retired + old.last
+            reports.append(report)
+        return reports
 
     async def collect_stats(self, within: float = 1.0) -> list[Stats]:
         """Per-worker stats from :meth:`collect_reports`."""
@@ -273,7 +290,7 @@ class Supervisor:
     async def _spawn(self, slot: _Slot) -> None:
         parent_sock, child_sock = socket.socketpair()
         inherited: list[socket.socket | int] = [parent_sock, *self._close_in_child]
-        for other in self._slots:
+        for other in (*self._slots, *self._retiring):
             if other.sock is not None:
                 inherited.append(other.sock)
             if other.pidfd is not None:
@@ -380,7 +397,10 @@ class Supervisor:
             slot.ready.exception()
         if not slot.exited.done():
             slot.exited.set_result(code)
-        if self._stopping or not self._running:
+        if slot.successor is not None:
+            slot.successor.retired = slot.successor.retired + slot.retired
+            slot.retired = WorkerReport()
+        if self._stopping or not self._running or slot not in self._slots:
             log.info(
                 "worker %d (pid %d) exited with %s", slot.index, pid, _describe(code)
             )
@@ -479,47 +499,105 @@ class Supervisor:
             slot.sock.close()
         slot.sock = None
 
-    async def _stop(self, drain: float) -> None:
-        self._stopping = True
-        for slot in self._slots:
-            if slot.restart is not None:
-                slot.restart.cancel()
-        alive = [slot for slot in self._slots if slot.alive]
+    async def _drain_processes(self, slots: list[_Slot], drain: float) -> None:
+        """Ask ``slots``' processes to drain and exit; kill the stragglers."""
+        alive = [slot for slot in slots if slot.alive]
         for slot in alive:
             if slot.channel is None:
                 continue
             with contextlib.suppress(ConnectionError, RuntimeError):
                 slot.channel.send_nowait({"op": "stop", "drain": drain})
         exits = [slot.exited for slot in alive]
-        if exits:
-            # Workers force-close their own connections at the deadline;
-            # kill_grace covers the time to do it and exit.
-            _, late = await asyncio.wait(exits, timeout=drain + self._kill_grace)
-            if late:
-                stuck = [s for s in alive if not s.exited.done()]
-                log.warning(
-                    "killing %d workers that did not exit in time: %s",
-                    len(stuck),
-                    ", ".join(str(s.pid) for s in stuck),
-                )
-                for slot in stuck:
-                    if slot.pid is not None:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.kill(slot.pid, signal.SIGKILL)
-                await asyncio.wait(late, timeout=self._kill_grace)
+        if not exits:
+            return
+        # Workers force-close their own connections at the deadline;
+        # kill_grace covers the time to do it and exit.
+        _, late = await asyncio.wait(exits, timeout=drain + self._kill_grace)
+        if not late:
+            return
+        stuck = [s for s in alive if not s.exited.done()]
+        log.warning(
+            "killing %d workers that did not exit in time: %s",
+            len(stuck),
+            ", ".join(str(s.pid) for s in stuck),
+        )
+        for slot in stuck:
+            if slot.pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(slot.pid, signal.SIGKILL)
+        await asyncio.wait(late, timeout=self._kill_grace)
+
+    def _release(self, slot: _Slot) -> None:
+        for task in (slot.reader, slot.finishing, slot.restart):
+            if task is not None:
+                task.cancel()
+        self._close_channel(slot)
+        if slot.poller is not None:
+            slot.poller.cancel()
+            slot.poller = None
+        if slot.pidfd is not None:
+            slot.loop.remove_reader(slot.pidfd)
+            os.close(slot.pidfd)
+            slot.pidfd = None
+
+    async def _stop(self, drain: float) -> None:
+        self._stopping = True
         for slot in self._slots:
-            for task in (slot.reader, slot.finishing):
-                if task is not None:
-                    task.cancel()
-            if slot.poller is not None:
-                slot.poller.cancel()
-                slot.poller = None
-            self._close_channel(slot)
-            if slot.pidfd is not None:
-                slot.loop.remove_reader(slot.pidfd)
-                os.close(slot.pidfd)
-                slot.pidfd = None
+            if slot.restart is not None:
+                slot.restart.cancel()
+        await self._drain_processes([*self._slots, *self._retiring], drain)
+        for slot in (*self._slots, *self._retiring):
+            self._release(slot)
         self._running = False
+
+    # ---- recycling -------------------------------------------------------------
+
+    async def recycle(self, drain: float | None = None) -> None:
+        """Replace every worker process with a fresh one, slot by slot.
+
+        Each replacement is forked and must report ready before the old
+        process is asked to drain (for ``drain`` seconds, by default the
+        supervisor's), so the port always has a listener. Counters
+        carry over to the new process. If a replacement fails to start,
+        the old process keeps serving and :class:`WorkerStartError` is
+        raised. Concurrent calls wait for the recycle in progress.
+        """
+        if not self._running or self._stopping:
+            raise RuntimeError("supervisor is not running")
+        drain = self._drain if drain is None else max(0.0, drain)
+        async with self._recycling:
+            for index in range(len(self._slots)):
+                await self._recycle_slot(index, drain)
+
+    async def _recycle_slot(self, index: int, drain: float) -> None:
+        if self._stopping:
+            return
+        old = self._slots[index]
+        new = _Slot(index, old.loop)
+        new.restarts = old.restarts
+        new.crashes = old.crashes
+        await self._spawn(new)
+        try:
+            await self._await_ready(new)
+        except WorkerStartError:
+            await asyncio.wait({new.exited}, timeout=self._kill_grace)
+            self._release(new)
+            raise
+        if old.restart is not None:
+            old.restart.cancel()
+        new.retired, old.retired = old.retired, WorkerReport()
+        old.successor = new
+        self._slots[index] = new
+        log.info("worker %d recycled: pid %s -> %s", index, old.pid, new.pid)
+        if not old.alive:
+            self._release(old)
+            return
+        self._retiring.append(old)
+        try:
+            await self._drain_processes([old], drain)
+        finally:
+            self._retiring.remove(old)
+            self._release(old)
 
 
 def _try_reap(pid: int) -> int | None:

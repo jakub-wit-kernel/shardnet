@@ -48,8 +48,9 @@ def reset_after_fork(inherited: Iterable[socket.socket | int] = ()) -> None:
     - The signal wakeup fd is the parent loop's self-pipe, shared across
       the fork: a signal delivered to the child would wake the parent
       and look like the parent's own.
-    - SIGINT is ignored: a terminal's Ctrl-C reaches the whole process
-      group, and the supervisor decides how its workers stop.
+    - SIGINT and SIGHUP are ignored: a terminal's Ctrl-C or hangup
+      reaches the whole process group, and the supervisor decides how
+      its workers stop or are recycled.
     - ``inherited`` sockets and descriptors (the supervisor's ends of
       other workers' channels, its pidfds) are closed, or a worker would
       keep a sibling's channel open after the supervisor died. Sockets
@@ -59,6 +60,7 @@ def reset_after_fork(inherited: Iterable[socket.socket | int] = ()) -> None:
     asyncio.events._set_running_loop(None)
     signal.set_wakeup_fd(-1)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     for item in inherited:
         with contextlib.suppress(OSError):

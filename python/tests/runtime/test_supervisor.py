@@ -190,10 +190,9 @@ async def test_idle_workers_exit_promptly_on_sigint() -> None:
 async def test_stuck_worker_is_killed_after_drain_and_grace() -> None:
     args = ("--workers", "1", "--drain", "0.2", "--kill-grace", "0.3")
     async with supervised(*args) as (proc, ready):
-        _, writer = await connect(ready["tcp_port"])
+        reader, writer = await connect(ready["tcp_port"])
         writer.write(b"hang")
-        await writer.drain()
-        await asyncio.sleep(0.05)
+        assert await asyncio.wait_for(reader.readexactly(7), 5) == b"hanging"
         proc.signal(signal.SIGTERM)
         assert await proc.wait() == 0
         assert "killing 1 workers" in proc.stderr
@@ -306,3 +305,99 @@ async def test_unpinned_workers_keep_every_cpu() -> None:
         assert reply.partition(":")[2] == allowed
         proc.signal(signal.SIGTERM)
         assert await proc.wait() == 0
+
+
+# ---- recycling -------------------------------------------------------------
+
+
+async def test_recycle_replaces_every_worker_and_keeps_counters() -> None:
+    async with supervised("--workers", "2") as (proc, ready):
+        port = ready["tcp_port"]
+        old = set(ready["pids"])
+        for _ in range(5):
+            assert await echo_once(port, b"before") == b"before"
+        proc.signal(signal.SIGHUP)
+        new = set(json.loads(await proc.next_line())["pids"])
+        assert len(new) == 2
+        assert not new & old
+        assert all(process_gone(pid) for pid in old)
+        seen = {int(await ask(port, b"pid")) for _ in range(20)}
+        assert seen <= new
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
+        final = json.loads(await proc.next_line())
+        assert final["stats"]["accepted"] == 25
+        assert final["stats"]["closed"] == 25
+        assert final["restarts"] == 0
+        await proc.wait_stderr("recycled: pid")
+
+
+async def test_recycle_drains_open_connections_on_the_old_process() -> None:
+    async with supervised("--workers", "1", "--recycle-drain", "5") as (proc, ready):
+        port = ready["tcp_port"]
+        (old,) = ready["pids"]
+        reader, writer = await connect(port)
+        writer.write(b"pid")
+        assert int(await asyncio.wait_for(reader.read(64), 5)) == old
+        proc.signal(signal.SIGHUP)
+        # The default on_shutdown closes after flushing: a clean EOF.
+        assert await read_until_eof(reader, within=5) == b""
+        writer.close()
+        (new,) = json.loads(await proc.next_line())["pids"]
+        assert new != old
+        assert process_gone(old)
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
+        final = json.loads(await proc.next_line())
+        assert final["stats"]["accepted"] == 1
+        assert final["stats"]["closed"] == 1
+
+
+async def test_the_port_is_never_refused_while_recycling() -> None:
+    async with supervised("--workers", "2") as (proc, ready):
+        port = ready["tcp_port"]
+        proc.signal(signal.SIGHUP)
+        answered = 0
+        done = asyncio.ensure_future(proc.next_line())
+        while not done.done():
+            # connect() itself fails only if no process is listening. A
+            # connection still queued at an old process when it stops
+            # listening is reset afterwards, which the kernel allows.
+            reader, writer = await connect(port)
+            try:
+                writer.write(b"x")
+                if await asyncio.wait_for(reader.read(1), 5) == b"x":
+                    answered += 1
+            except ConnectionResetError:
+                pass
+            finally:
+                writer.close()
+        assert answered > 0
+        assert "pids" in json.loads(done.result())
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
+
+
+async def test_a_hung_worker_is_killed_when_recycled() -> None:
+    args = ("--workers", "1", "--recycle-drain", "0.2", "--kill-grace", "0.3")
+    async with supervised(*args) as (proc, ready):
+        port = ready["tcp_port"]
+        (old,) = ready["pids"]
+        reader, writer = await connect(port)
+        writer.write(b"hang")
+        assert await asyncio.wait_for(reader.readexactly(7), 5) == b"hanging"
+        proc.signal(signal.SIGHUP)
+        (new,) = json.loads(await proc.next_line())["pids"]
+        assert new != old
+        assert process_gone(old)
+        await proc.wait_stderr("killing 1 workers")
+        writer.close()
+        assert await echo_once(port, b"fresh") == b"fresh"
+        proc.signal(signal.SIGTERM)
+        assert await proc.wait() == 0
+
+
+async def test_recycle_requires_a_running_supervisor() -> None:
+    sup = Supervisor(EchoHandler(), RuntimeConfig(workers=1))
+    with pytest.raises(RuntimeError, match="not running"):
+        await sup.recycle()
