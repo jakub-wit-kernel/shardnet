@@ -31,7 +31,7 @@ from shardnet.common.netutil import bind_tcp, format_address
 from .config import KVConfig
 from .engine import Engine
 from .parser import DEFAULT_MAX_MULTIBULK_LEN, NEED_MORE, RespParser
-from .registry import NO_REPLY
+from .registry import BLOCKED, NO_REPLY
 from .resp import ReplyError, encode
 from .session import Session
 
@@ -79,6 +79,7 @@ class Connection(asyncio.Protocol):
             close=self._close_from_engine,
             output_size=transport.get_write_buffer_size,
             input_size=lambda: self.parser.buffered,
+            resume=self._resume,
         )
         if len(self.server.connections) >= self.engine.config.maxclients:
             self.engine.stats.connections_rejected += 1
@@ -132,7 +133,7 @@ class Connection(asyncio.Protocol):
             return
         self._processing = True
         try:
-            while not self._closing and not self._reading_paused:
+            while not (self._closing or self._reading_paused or session.blocked):
                 try:
                     argv = self.parser.gets()
                 except ProtocolError as e:
@@ -142,6 +143,8 @@ class Connection(asyncio.Protocol):
                 if argv is NEED_MORE:
                     break
                 reply = self.engine.execute(session, argv)
+                if reply is BLOCKED:
+                    break
                 if reply is not NO_REPLY:
                     self._pending.append(encode(reply, session.protocol))
                 if session.authenticated and self._preauth:
@@ -161,6 +164,10 @@ class Connection(asyncio.Protocol):
                 self.transport.write(data)
                 if self.session is not None:
                     self.engine.check_output_limits(self.session)
+
+    def _resume(self) -> None:
+        # Not inline: the caller is serving another client's command.
+        asyncio.get_running_loop().call_soon(self._process)
 
     def _deliver(self, reply: Any) -> None:
         session = self.session
@@ -212,6 +219,7 @@ class KVServer:
         sock = bind_tcp(self.config.host, self.config.port)
         self.port = sock.getsockname()[1]
         self._server = await loop.create_server(lambda: Connection(self), sock=sock)
+        self.engine.blocking.schedule = loop.call_later
         self._cron = asyncio.create_task(self._run_cron(), name="kv-cron")
         log.info("kv listening on %s", format_address(self.config.host, self.port))
 

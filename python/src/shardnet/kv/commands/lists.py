@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""List commands on ``collections.deque`` values.
+"""List commands on ``collections.deque`` values, including blocking pops.
 
 A deque gives O(1) pushes and pops at both ends, which are the hot list
 operations. Positional access in the middle is O(n), as in Redis's
 quicklist. A list whose last element is removed is deleted, so an empty
 list never exists in the keyspace.
+
+BLPOP, BRPOP, BLMOVE and BRPOPLPUSH answer at once when they can and
+are then propagated as their non-blocking forms. Otherwise they register
+a :class:`~shardnet.kv.blocking.Waiter`; inside EXEC they never block
+and answer as if the timeout had passed.
 """
 
 from __future__ import annotations
@@ -13,13 +18,16 @@ import itertools
 from collections import deque
 from typing import Any
 
+from ..blocking import Waiter
 from ..db import Database
-from ..errors import INDEX_OUT_OF_RANGE, NO_SUCH_KEY, SYNTAX, parse_int
-from ..registry import command
+from ..errors import INDEX_OUT_OF_RANGE, NO_SUCH_KEY, SYNTAX, parse_int, parse_timeout
+from ..registry import BLOCKED, command
 from ..resp import NULL_ARRAY, OK, ReplyError
 from ..session import Session
 
 __all__ = ["list_move", "list_pop", "list_push", "normalize_range"]
+
+_DIRECTIONS = {True: b"LEFT", False: b"RIGHT"}
 
 
 def normalize_range(start: int, stop: int, n: int) -> tuple[int, int] | None:
@@ -302,3 +310,104 @@ def lmove(s: Session, argv: list[bytes]) -> Any:
 @command("rpoplpush", 3, "write denyoom", keys=(1, 2, 1))
 def rpoplpush(s: Session, argv: list[bytes]) -> Any:
     return list_move(s.db, argv[1], argv[2], from_left=False, to_left=True)
+
+
+def _deadline(s: Session, timeout: float) -> int | None:
+    return None if timeout == 0 else s.db.ks.now() + round(timeout * 1000)
+
+
+def _pop_wrap(key: bytes, reply: Any) -> Any:
+    # A key that vanished or changed type keeps the client waiting.
+    if reply is None or isinstance(reply, ReplyError):
+        return None
+    return [key, reply]
+
+
+def _blocking_pop(s: Session, argv: list[bytes], *, left: bool) -> Any:
+    keys, timeout = argv[1:-1], parse_timeout(argv[-1])
+    name = b"LPOP" if left else b"RPOP"
+    for key in keys:
+        if s.db.get(key, deque):
+            value = list_pop(s.db, key, left=left)
+            s.engine.propagate_as([name, key])
+            return [key, value]
+    if s.engine.in_exec:
+        return NULL_ARRAY
+    s.engine.blocking.block(
+        Waiter(
+            session=s,
+            db=s.db_index,
+            keys=keys,
+            deadline_ms=_deadline(s, timeout),
+            serve_argv=lambda key: [name, key],
+            wrap=_pop_wrap,
+            timeout_reply=NULL_ARRAY,
+        )
+    )
+    return BLOCKED
+
+
+@command("blpop", -3, "write blocking", keys=(1, -2, 1))
+def blpop(s: Session, argv: list[bytes]) -> Any:
+    return _blocking_pop(s, argv, left=True)
+
+
+@command("brpop", -3, "write blocking", keys=(1, -2, 1))
+def brpop(s: Session, argv: list[bytes]) -> Any:
+    return _blocking_pop(s, argv, left=False)
+
+
+def _blocking_move(
+    s: Session,
+    src: bytes,
+    dst: bytes,
+    *,
+    from_left: bool,
+    to_left: bool,
+    timeout: float,
+) -> Any:
+    lmove_argv = [b"LMOVE", src, dst, _DIRECTIONS[from_left], _DIRECTIONS[to_left]]
+    if s.db.get(src, deque):
+        value = list_move(s.db, src, dst, from_left=from_left, to_left=to_left)
+        s.engine.propagate_as(lmove_argv)
+        return value
+    if s.engine.in_exec:
+        return None
+    s.engine.blocking.block(
+        Waiter(
+            session=s,
+            db=s.db_index,
+            keys=[src],
+            deadline_ms=_deadline(s, timeout),
+            serve_argv=lambda _key: lmove_argv,
+            # A WRONGTYPE destination is reported to the waiting client.
+            wrap=lambda _key, reply: reply,
+            timeout_reply=None,
+        )
+    )
+    return BLOCKED
+
+
+@command("blmove", 6, "write denyoom blocking", keys=(1, 2, 1))
+def blmove(s: Session, argv: list[bytes]) -> Any:
+    from_left, to_left = _side(argv[3]), _side(argv[4])
+    return _blocking_move(
+        s,
+        argv[1],
+        argv[2],
+        from_left=from_left,
+        to_left=to_left,
+        timeout=parse_timeout(argv[5]),
+    )
+
+
+@command("brpoplpush", 4, "write denyoom blocking", keys=(1, 2, 1))
+def brpoplpush(s: Session, argv: list[bytes]) -> Any:
+    return _blocking_move(
+        s,
+        argv[1],
+        argv[2],
+        from_left=False,
+        to_left=True,
+        timeout=parse_timeout(argv[3]),
+    )

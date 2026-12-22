@@ -35,6 +35,7 @@ class Session:
         close: Callable[[bool], None] | None = None,
         output_size: Callable[[], int] | None = None,
         input_size: Callable[[], int] | None = None,
+        resume: Callable[[], None] | None = None,
     ) -> None:
         self.engine = engine
         self.id = session_id
@@ -44,6 +45,7 @@ class Session:
         self._close = close
         self._output_size = output_size
         self._input_size = input_size
+        self._resume = resume
         self.name = b""
         self.protocol = 2
         self.db_index = 0
@@ -96,6 +98,11 @@ class Session:
         """Send an out-of-band reply or push message to the client."""
         if self._deliver is not None and not self.closing:
             self._deliver(reply)
+
+    def resume(self) -> None:
+        """A blocked command was answered: continue with pipelined input."""
+        if self._resume is not None and not self.closing:
+            self._resume()
 
     def close(self, *, abort: bool = False) -> None:
         """Ask the connection to disconnect this client.

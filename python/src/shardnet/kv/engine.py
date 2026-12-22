@@ -25,6 +25,7 @@ from typing import Any
 from shardnet.common.log import get_logger
 
 from . import commands as _commands  # noqa: F401  (registers every command)
+from .blocking import BlockingManager
 from .config import KVConfig
 from .db import Clock, Database, Keyspace, KeyspaceEvents
 from .errors import arity_error
@@ -89,6 +90,9 @@ class Engine(KeyspaceEvents):
         self.stats = EngineStats()
         self.propagators: list[Propagator] = []
         self.pubsub = PubSubHub()
+        self.blocking = BlockingManager(self)
+        # True while EXEC runs queued commands: blocking commands must not block.
+        self.in_exec = False
         # (db, key) -> sessions WATCHing it.
         self.watchers: dict[tuple[int, bytes], set[Session]] = {}
         self._propagate_as: list[list[bytes]] | None = None
@@ -110,6 +114,7 @@ class Engine(KeyspaceEvents):
         session.closing = True
         self.pubsub.drop(session)
         self.unwatch_all(session)
+        self.blocking.remove(session)
         self.sessions.pop(session.id, None)
 
     # -- execution --------------------------------------------------------
@@ -144,7 +149,10 @@ class Engine(KeyspaceEvents):
                 )
             session.multi.append(argv)
             return QUEUED
-        return self.call(session, spec, argv)
+        reply = self.call(session, spec, argv)
+        if self.blocking.has_ready:
+            self.blocking.serve_ready()
+        return reply
 
     def _reject(self, session: Session, error: ReplyError) -> ReplyError:
         self.stats.errors += 1
@@ -212,12 +220,14 @@ class Engine(KeyspaceEvents):
         )
         replies: list[Any] = []
         self.keyspace.freeze_time()
+        self.in_exec = True
         try:
             for argv in queued:
                 # Queueing already proved the command exists.
                 spec = COMMANDS[argv[0].lower()]
                 replies.append(self.call(session, spec, argv))
         finally:
+            self.in_exec = False
             self.keyspace.unfreeze_time()
             self.propagators = sinks
         if logged:
@@ -268,6 +278,8 @@ class Engine(KeyspaceEvents):
     def cron(self) -> None:
         """Periodic housekeeping; the server calls this ``hz`` times a second."""
         self._close_idle_clients()
+        # Backstop for the per-waiter timers the server arms.
+        self.blocking.expire_due()
         for db in self.keyspace.dbs:
             # Finish table resizes that no write is driving forward.
             if db.data.is_rehashing:
@@ -323,6 +335,7 @@ class Engine(KeyspaceEvents):
     def modified(self, db: Database, key: bytes) -> None:
         if self.watchers:
             self._touch_watchers(db.index, key)
+        self.blocking.signal(db.index, key)
 
     def flushed(self, db: Database) -> None:
         for index, key in list(self.watchers):

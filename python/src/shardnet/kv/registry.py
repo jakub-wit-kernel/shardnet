@@ -29,19 +29,25 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:
     from .session import Session
 
-__all__ = ["COMMANDS", "NO_REPLY", "CommandSpec", "Handler", "command"]
+__all__ = ["BLOCKED", "COMMANDS", "NO_REPLY", "CommandSpec", "Handler", "command"]
 
 Handler = Callable[["Session", list[bytes]], Any]
 
 
-class _NoReply:
+class _Marker:
+    def __init__(self, name: str) -> None:
+        self._name = name
+
     def __repr__(self) -> str:
-        return "NO_REPLY"
+        return self._name
 
 
 # Returned by handlers that already sent their replies through the session
 # (SUBSCRIBE and friends answer once per channel).
-NO_REPLY: Final[Any] = _NoReply()
+NO_REPLY: Final[Any] = _Marker("NO_REPLY")
+# Returned by blocking commands that queued the client; the reply follows
+# later through the session.
+BLOCKED: Final[Any] = _Marker("BLOCKED")
 
 _KNOWN_FLAGS: Final = frozenset(
     {
