@@ -361,3 +361,33 @@ async def test_stats_count_queries_rcodes_and_truncation(server: DnsServer) -> N
         "rate_limited": 0,
         "rcodes": {"NOERROR": 3, "NXDOMAIN": 1, "REFUSED": 1},
     }
+
+
+async def test_failed_start_releases_both_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shardnet.dns.server as server_module
+
+    opened: list[socket.socket] = []
+    real_bind_tcp = server_module.bind_tcp
+    real_bind_udp = server_module.bind_udp
+
+    def track(bind):  # type: ignore[no-untyped-def]
+        def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+            sock = bind(*args, **kwargs)
+            opened.append(sock)
+            return sock
+
+        return wrapper
+
+    async def refuse(*args: object, **kwargs: object) -> None:
+        raise OSError("no TCP for you")
+
+    monkeypatch.setattr(server_module, "bind_tcp", track(real_bind_tcp))
+    monkeypatch.setattr(server_module, "bind_udp", track(real_bind_udp))
+    monkeypatch.setattr(server_module.asyncio, "start_server", refuse)
+    srv = DnsServer(make_authority(), "127.0.0.1", 0)
+    with pytest.raises(OSError, match="no TCP"):
+        await srv.start()
+    assert len(opened) == 2
+    assert all(sock.fileno() == -1 for sock in opened)

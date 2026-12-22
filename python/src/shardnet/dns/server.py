@@ -231,11 +231,21 @@ class DnsServer:
         loop = asyncio.get_running_loop()
         tcp_sock, udp_sock = self._bind_pair()
         self.port = tcp_sock.getsockname()[1]
-        _, protocol = await loop.create_datagram_endpoint(
-            lambda: _UdpProtocol(self), sock=udp_sock
-        )
-        self._udp = protocol
-        self._tcp = await asyncio.start_server(self._tcp_client, sock=tcp_sock)
+        try:
+            _, protocol = await loop.create_datagram_endpoint(
+                lambda: _UdpProtocol(self), sock=udp_sock
+            )
+            self._udp = protocol
+            self._tcp = await asyncio.start_server(self._tcp_client, sock=tcp_sock)
+        except BaseException:
+            # Half a server is worse than none: release both sockets so a
+            # retry (or another process) can have the port.
+            if self._udp is not None and self._udp.transport is not None:
+                self._udp.transport.close()
+            self._udp = None
+            udp_sock.close()
+            tcp_sock.close()
+            raise
         self._accepting = True
         log.info("dns listening on %s:%d (udp+tcp)", self.host, self.port)
 
