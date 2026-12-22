@@ -34,8 +34,9 @@ import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
+from shardnet.common.errors import ShardnetError
 from shardnet.common.log import get_logger
 
 from .compress import ContentDecoder
@@ -58,6 +59,7 @@ __all__ = [
     "ClientResponse",
     "HttpClient",
     "Origin",
+    "TooManyRedirectsError",
 ]
 
 log = get_logger("http.client")
@@ -94,6 +96,7 @@ class ClientConfig:
     max_per_origin: int = 10
     """Concurrent connections per origin; more requests wait their turn."""
     max_idle_per_origin: int = 10
+    max_redirects: int = 10
     decompress: bool = True
     """Ask for gzip/deflate and decode bodies transparently."""
     idle_timeout: float = 30.0
@@ -354,6 +357,21 @@ class ClientResponse:
             self.close()
         return chunk
 
+    async def discard(self, limit: int = 64 * 1024) -> None:
+        """Skip a small body so the connection can be reused; close the
+        connection instead if more than ``limit`` bytes are left."""
+        if self._connection is None:
+            return
+        skipped = 0
+        try:
+            async for chunk in self.iter_raw():
+                skipped += len(chunk)
+                if skipped > limit:
+                    break
+        except (ConnectionError, TimeoutError, ParseError):
+            pass
+        self.close()
+
     async def iter_raw(self) -> AsyncIterator[bytes]:
         """The body as it arrives, still content-encoded."""
         while chunk := await self._next_chunk():
@@ -470,6 +488,11 @@ class _OriginPool:
 
 
 _IDEMPOTENT = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"})
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+
+
+class TooManyRedirectsError(ShardnetError):
+    """A redirect chain was longer than ``ClientConfig.max_redirects``."""
 
 
 class HttpClient:
@@ -505,8 +528,14 @@ class HttpClient:
         body: Body = None,
         json: Any = None,
         params: Mapping[str, str] | None = None,
+        follow_redirects: bool = True,
     ) -> ClientResponse:
-        """Send a request and return once the response head has arrived."""
+        """Send a request and return once the final response head arrived.
+
+        Redirects are followed up to ``max_redirects`` times (see
+        :meth:`_redirect` for the rules); the responses passed on the way
+        are in ``response.history``.
+        """
         if self._closed:
             raise RuntimeError("client is closed")
         method = method.upper()
@@ -518,10 +547,65 @@ class HttpClient:
                 raise ValueError("pass either body or json, not both")
             body = _dumps(json)
             fields.setdefault("Content-Type", "application/json")
-        origin, target = split_url(url)
-        fields.setdefault("Host", origin.authority)
         for name, value in self.headers.items():
             fields.setdefault(name, value)
+        history: list[ClientResponse] = []
+        while True:
+            response = await self._send(method, url, fields.copy(), body)
+            if not follow_redirects or response.status not in _REDIRECTS:
+                break
+            hop = self._redirect(response, method, fields, body)
+            if hop is None:
+                break
+            if len(history) >= self.config.max_redirects:
+                response.close()
+                raise TooManyRedirectsError(
+                    f"more than {self.config.max_redirects} redirects from {url}"
+                )
+            await response.discard()
+            history.append(response)
+            url, method, fields, body = hop
+        response.history = history
+        return response
+
+    def _redirect(
+        self, response: ClientResponse, method: str, fields: Headers, body: Body
+    ) -> tuple[str, str, Headers, Body] | None:
+        """The next hop for a redirect response, or None to stop there.
+
+        303, and 301/302 after a POST, turn into a bodyless GET (as
+        browsers do); 307 and 308 repeat the method and body, which is
+        only possible when the body is not a one-shot stream. Credentials
+        are not forwarded to another origin.
+        """
+        location = response.headers.get("location")
+        if not location:
+            return None
+        url = urljoin(response.url, location.strip())
+        try:
+            new_origin, _ = split_url(url)
+        except ValueError:
+            return None  # e.g. https: leave it to the caller
+        fields = fields.copy()
+        status = response.status
+        if status == 303 or (status in (301, 302) and method == "POST"):
+            method = "GET" if method != "HEAD" else method
+            body = None
+            for name in ("Content-Type", "Content-Length", "Transfer-Encoding"):
+                fields.remove(name)
+        elif body is not None and not isinstance(body, bytes | str):
+            return None
+        if new_origin != split_url(response.url)[0]:
+            for name in ("Authorization", "Cookie", "Proxy-Authorization"):
+                fields.remove(name)
+        return url, method, fields, body
+
+    async def _send(
+        self, method: str, url: str, fields: Headers, body: Body
+    ) -> ClientResponse:
+        """One request on a pooled connection, retried once if stale."""
+        origin, target = split_url(url)
+        fields.set("Host", origin.authority)
         pool = self._pools.get(origin)
         if pool is None:
             pool = self._pools[origin] = _OriginPool(origin, self.config)
