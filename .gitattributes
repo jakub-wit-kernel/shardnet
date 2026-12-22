@@ -1,0 +1,8 @@
+# GitHub Linguist: how files count in the repository's language bar.
+
+# The Python package is first-party source, not vendored code.
+python/** linguist-vendored=false
+# Lock files are generated; guides are documentation.
+python/uv.lock linguist-generated=true
+docs/** linguist-documentation
+python/docs/** linguist-documentation
