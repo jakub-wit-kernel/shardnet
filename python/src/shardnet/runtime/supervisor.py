@@ -56,6 +56,8 @@ log = get_logger("runtime")
 # How often to poll for exits where pidfds are unavailable (old kernels,
 # restrictive seccomp profiles).
 _POLL_INTERVAL = 0.05
+# How long an exited worker's last messages may take to be read.
+_CHANNEL_DRAIN = 1.0
 
 
 class WorkerStartError(ShardnetError):
@@ -107,6 +109,7 @@ class _Slot:
         self.pidfd: int | None = None
         self.reader: asyncio.Task[None] | None = None
         self.poller: asyncio.TimerHandle | None = None
+        self.finishing: asyncio.Task[None] | None = None
         self.restart: asyncio.Task[None] | None = None
         self.ready: asyncio.Future[dict[str, object]] = loop.create_future()
         self.exited: asyncio.Future[int] = loop.create_future()
@@ -335,7 +338,7 @@ class Supervisor:
         # The pidfd is readable only once the child has exited, so this
         # does not block.
         _, status = os.waitpid(pid, 0)
-        self._reaped(slot, pid, os.waitstatus_to_exitcode(status))
+        self._exited(slot, pid, os.waitstatus_to_exitcode(status))
 
     def _poll_exit(self, slot: _Slot, pid: int) -> None:
         slot.poller = None
@@ -345,6 +348,18 @@ class Supervisor:
                 _POLL_INTERVAL, self._poll_exit, slot, pid
             )
             return
+        self._exited(slot, pid, code)
+
+    def _exited(self, slot: _Slot, pid: int, code: int) -> None:
+        slot.finishing = asyncio.ensure_future(self._finish(slot, pid, code))
+
+    async def _finish(self, slot: _Slot, pid: int, code: int) -> None:
+        # The exit can be seen before the worker's last messages (its final
+        # report, say) have been read. Read to EOF first, or that report
+        # would land after the incarnation was retired and count twice.
+        if slot.reader is not None:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(slot.reader), _CHANNEL_DRAIN)
         self._reaped(slot, pid, code)
 
     def _reaped(self, slot: _Slot, pid: int, code: int) -> None:
@@ -488,8 +503,9 @@ class Supervisor:
                             os.kill(slot.pid, signal.SIGKILL)
                 await asyncio.wait(late, timeout=self._kill_grace)
         for slot in self._slots:
-            if slot.reader is not None:
-                slot.reader.cancel()
+            for task in (slot.reader, slot.finishing):
+                if task is not None:
+                    task.cancel()
             if slot.poller is not None:
                 slot.poller.cancel()
                 slot.poller = None
