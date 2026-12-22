@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from shardnet.common.errors import ProtocolError
 from shardnet.common.log import get_logger
@@ -30,13 +30,16 @@ from shardnet.common.netutil import bind_tcp, format_address
 
 from .config import KVConfig
 from .engine import Engine
-from .parser import NEED_MORE, RespParser
+from .parser import DEFAULT_MAX_MULTIBULK_LEN, NEED_MORE, RespParser
 from .resp import ReplyError, encode
 from .session import Session
 
 __all__ = ["Connection", "KVServer"]
 
 log = get_logger("kv")
+
+PREAUTH_MAX_BULK_LEN: Final = 16 * 1024
+PREAUTH_MAX_MULTIBULK_LEN: Final = 10
 
 
 def _peer(transport: asyncio.BaseTransport, name: str) -> str:
@@ -61,6 +64,7 @@ class Connection(asyncio.Protocol):
         self._processing = False
         self._reading_paused = False
         self._closing = False
+        self._preauth = False
 
     # -- asyncio.Protocol -------------------------------------------------
 
@@ -75,6 +79,18 @@ class Connection(asyncio.Protocol):
             output_size=transport.get_write_buffer_size,
         )
         self.server.connections.add(self)
+        self._set_limits(authenticated=self.session.authenticated)
+
+    def _set_limits(self, *, authenticated: bool) -> None:
+        # Until a client authenticates it may only send tiny commands, so an
+        # anonymous peer cannot make the server buffer large requests.
+        self._preauth = not authenticated
+        if authenticated:
+            self.parser.max_bulk_len = self.engine.config.proto_max_bulk_len
+            self.parser.max_multibulk_len = DEFAULT_MAX_MULTIBULK_LEN
+        else:
+            self.parser.max_bulk_len = PREAUTH_MAX_BULK_LEN
+            self.parser.max_multibulk_len = PREAUTH_MAX_MULTIBULK_LEN
 
     def data_received(self, data: bytes) -> None:
         if self._closing:
@@ -120,6 +136,8 @@ class Connection(asyncio.Protocol):
                     break
                 reply = self.engine.execute(session, argv)
                 self._pending.append(encode(reply, session.protocol))
+                if session.authenticated and self._preauth:
+                    self._set_limits(authenticated=True)
                 if session.close_after_reply:
                     self.close()
                     break
