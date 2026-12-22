@@ -68,6 +68,12 @@ class Lexer:
     def _error(self, line: int, message: str) -> ZoneSyntaxError:
         return ZoneSyntaxError(self._source, line, message)
 
+    def _check_escape(self, i: int, line: int) -> None:
+        # A backslash must escape a character on the same line; letting it
+        # swallow the newline would silently merge two records.
+        if i + 1 >= len(self._text) or self._text[i + 1] in "\r\n":
+            raise self._error(line, "backslash at the end of a line")
+
     def __iter__(self) -> Iterator[Entry]:
         text = self._text
         n = len(text)
@@ -116,6 +122,7 @@ class Lexer:
                     if i >= n or text[i] == "\n":
                         raise self._error(line, "unterminated quoted string")
                     if text[i] == "\\":
+                        self._check_escape(i, line)
                         i += 2
                         continue
                     if text[i] == '"':
@@ -126,8 +133,11 @@ class Lexer:
             else:
                 start = i
                 while i < n and text[i] not in ' \t\r\n;()"':
-                    i += 2 if text[i] == "\\" else 1
-                tokens.append(Token(text[start : min(i, n)]))
+                    if text[i] == "\\":
+                        self._check_escape(i, line)
+                        i += 1
+                    i += 1
+                tokens.append(Token(text[start:i]))
         if depth:
             raise self._error(paren_line, "unbalanced '(' at end of input")
         if tokens:

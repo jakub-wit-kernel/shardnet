@@ -141,3 +141,9 @@ def test_parse_ttl_limit() -> None:
     assert parse_ttl(str(MAX_TTL)) == MAX_TTL
     with pytest.raises(TextError, match="exceeds"):
         parse_ttl(str(MAX_TTL + 1))
+
+
+@pytest.mark.parametrize("text", ["a b\\\nc\n", 'a "b\\\n"\n', "a\\", 'x "\\'])
+def test_backslash_cannot_escape_a_line_break(text: str) -> None:
+    with pytest.raises(ZoneSyntaxError, match=":1: backslash at the end of a line"):
+        list(Lexer(text))
