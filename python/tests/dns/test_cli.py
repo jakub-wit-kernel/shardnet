@@ -262,3 +262,38 @@ async def test_sighup_reloads_zones(zone_file: Path) -> None:
         assert resp.answer[0].rdata.to_text() == "192.0.2.111"
     finally:
         assert await server.stop() == 0
+
+
+def test_check_zone_ok(zone_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["check-zone", str(zone_file)]) == 0
+    out = capsys.readouterr().out
+    assert out == f"{zone_file}: zone example.com. serial 1, 5 records\n"
+
+
+def test_check_zone_prints_canonical_text(
+    zone_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["check-zone", "--print", str(zone_file)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "$ORIGIN example.com."
+    assert "www\t300\tIN\tA\t192.0.2.2" in lines
+
+
+def test_check_zone_reports_every_problem(
+    tmp_path: Path, zone_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "bad.zone"
+    bad.write_text(ZONE + "www CNAME other\n@ NS ns2\n")
+    missing = tmp_path / "missing.zone"
+    syntax = tmp_path / "syntax.zone"
+    syntax.write_text("$ORIGIN example.com.\n$TTL 1\nwww A\n")
+    assert (
+        main(["check-zone", str(bad), str(missing), str(syntax), str(zone_file)]) == 1
+    )
+    captured = capsys.readouterr()
+    assert "zone example.com. is invalid:" in captured.err
+    assert "  CNAME at www.example.com. next to A" in captured.err
+    assert "  name server ns2.example.com. has no address records" in captured.err
+    assert "No such file" in captured.err
+    assert "syntax.zone:3: A needs 1 field" in captured.err
+    assert "serial 1" in captured.out

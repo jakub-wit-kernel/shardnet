@@ -180,3 +180,24 @@ def test_load_zone_syntax_error(tmp_path: Path) -> None:
     path.write_text("$ORIGIN example.com.\n$TTL 1\nwww A\n")
     with pytest.raises(ZoneSyntaxError, match=r"syntax\.zone:3"):
         load_zone(path)
+
+
+def test_to_text_round_trips_through_the_parser(tmp_path: Path) -> None:
+    z = zone(
+        'b A 192.0.2.2\na.b TXT "x y"\n@ MX 10 mail.example.net.\n'
+        "* AAAA 2001:db8::1\nsub NS ns.sub\nns.sub A 192.0.2.9\n"
+    )
+    text = z.to_text()
+    lines = text.splitlines()
+    assert lines[0] == "$ORIGIN example.com."
+    assert lines[1].startswith("@\t300\tIN\tSOA\t")
+    assert lines.index("b\t300\tIN\tA\t192.0.2.2") < lines.index(
+        'a.b\t300\tIN\tTXT\t"x y"'
+    )
+    path = tmp_path / "dump.zone"
+    path.write_text(text)
+    again = load_zone(path)
+    assert sorted(rr.to_text() for rr in again.records()) == sorted(
+        rr.to_text() for rr in z.records()
+    )
+    assert again.to_text() == text

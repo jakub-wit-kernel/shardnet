@@ -145,6 +145,21 @@ class Zone:
             len(r.rdatas) for node in self._nodes.values() for r in node.values()
         )
 
+    def to_text(self) -> str:
+        """The zone as a master file that :func:`load_zone` reads back.
+
+        The SOA comes first, then names in DNS order (compared from the
+        rightmost label), each name's RRsets by type, owners and names in
+        rdata relative to the origin.
+        """
+        lines = [f"$ORIGIN {self.origin}"]
+        names = sorted(self._nodes, key=lambda n: tuple(reversed(n.key)))
+        for name in names:
+            node = self._nodes[name]
+            for rrtype in sorted(node, key=lambda t: (t != RRType.SOA, t)):
+                lines += [rr.to_text(self.origin) for rr in node[rrtype].records()]
+        return "\n".join(lines) + "\n"
+
     def validate(self) -> list[str]:
         """Every consistency problem in the zone, in a stable order."""
         problems: list[str] = []

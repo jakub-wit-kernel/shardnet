@@ -7,6 +7,9 @@ UDP and TCP listen it prints ``listening dns=<port>``; SIGHUP reloads
 the zone files (keeping the old data if the new files are broken), and
 SIGINT or SIGTERM drain it.
 
+``shardnet dns check-zone`` parses and validates zone files without
+serving them, which is what to run before sending a server SIGHUP.
+
 ``shardnet dns query`` takes dig's argument style, so muscle memory
 works::
 
@@ -34,10 +37,11 @@ from shardnet.common.netutil import parse_address
 from .client import StubResolver
 from .constants import type_from_text
 from .dig import format_message, format_short
-from .errors import DnsError, TextError
+from .errors import DnsError, TextError, ZoneError
 from .name import Name
 from .service import DnsConfig, DnsService, ZoneSource
 from .transport import QueryError, Server
+from .zone import load_zone
 
 __all__ = ["main"]
 
@@ -219,6 +223,39 @@ def _run_serve(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     return 0
 
 
+def _add_check_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser("check-zone", help="parse and validate zone files")
+    p.add_argument("zones", nargs="+", metavar="[ORIGIN=]FILE", help="zone files")
+    p.add_argument(
+        "--print", action="store_true", help="print each zone in canonical form"
+    )
+
+
+def _run_check(ns: argparse.Namespace) -> int:
+    failed = 0
+    for text in ns.zones:
+        try:
+            source = ZoneSource.parse(text)
+            zone = load_zone(source.path, source.origin)
+        except ZoneError as e:
+            failed += 1
+            print(f"{text}: zone {e.origin} is invalid:", file=sys.stderr)
+            for problem in e.problems:
+                print(f"  {problem}", file=sys.stderr)
+            continue
+        except (DnsError, OSError) as e:
+            failed += 1
+            print(f"{text}: {e}", file=sys.stderr)
+            continue
+        if ns.print:
+            print(zone.to_text(), end="")
+        else:
+            print(
+                f"{text}: zone {zone.origin} serial {zone.serial}, {len(zone)} records"
+            )
+    return 1 if failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shardnet dns", description="Run a DNS server or query one."
@@ -226,6 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     _add_serve_parser(sub)
     _add_query_parser(sub)
+    _add_check_parser(sub)
     return parser
 
 
@@ -246,4 +284,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     ns = parser.parse_args(argv)
     if ns.command == "serve":
         return _run_serve(parser, ns)
+    if ns.command == "check-zone":
+        return _run_check(ns)
     return _run_query(parser, ns)
