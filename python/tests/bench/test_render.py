@@ -9,6 +9,7 @@ import pytest
 
 from shardnet.bench.render import (
     CSV_COLUMNS,
+    progress_line,
     render,
     render_json,
     render_markdown,
@@ -170,3 +171,11 @@ def test_text_open_loop_summary_warns_when_behind() -> None:
     r.stats.unsent = 50
     assert "fell behind" in render_text(r)
     assert "open loop" not in render_text(make_result())
+
+
+def test_progress_line() -> None:
+    summary = make_result().stats.series.summary(2)
+    line = progress_line(summary, "w1")
+    assert line.startswith("[w1] 3s  300 req/s  p50 ")
+    assert line.endswith("errors 0")
+    assert progress_line(summary).startswith("3s  ")

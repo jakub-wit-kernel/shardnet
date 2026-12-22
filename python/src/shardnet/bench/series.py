@@ -120,19 +120,21 @@ class TimeSeries:
     def __getitem__(self, idx: int) -> Slot:
         return self._slots[idx]
 
+    def summary(self, second: int) -> SlotSummary:
+        """Rates and percentiles of one second (zeros if nothing happened)."""
+        s = self._slots[second] if 0 <= second < len(self._slots) else Slot()
+        return SlotSummary(
+            second=second,
+            rps=float(s.requests),
+            p50_us=s.hist.percentile(50) / 1e3,
+            p99_us=s.hist.percentile(99) / 1e3,
+            errors=s.errors,
+            mbps=s.bytes / 1e6,
+        )
+
     def summaries(self) -> list[SlotSummary]:
         """One :class:`SlotSummary` per second, for reports and charts."""
-        return [
-            SlotSummary(
-                second=i,
-                rps=float(s.requests),
-                p50_us=s.hist.percentile(50) / 1e3,
-                p99_us=s.hist.percentile(99) / 1e3,
-                errors=s.errors,
-                mbps=s.bytes / 1e6,
-            )
-            for i, s in enumerate(self._slots)
-        ]
+        return [self.summary(i) for i in range(len(self._slots))]
 
     def to_dict(self) -> list[dict[str, Any]]:
         return [s.to_dict() for s in self._slots]

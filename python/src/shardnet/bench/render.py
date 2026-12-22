@@ -22,11 +22,13 @@ from shardnet.common.netutil import format_address
 
 from .charts import latency_chart, sparkline
 from .result import FORMAT_VERSION, RunResult
+from .series import SlotSummary
 from .stats import ErrorKind
 
 __all__ = [
     "CSV_COLUMNS",
     "FORMATS",
+    "progress_line",
     "render",
     "render_csv",
     "render_json",
@@ -40,6 +42,16 @@ FORMATS: tuple[str, ...] = ("text", "json", "csv", "markdown")
 
 def _codes_line(codes: Mapping[str, int]) -> str:
     return "  ".join(f"{k} {v}" for k, v in sorted(codes.items()))
+
+
+def progress_line(summary: SlotSummary, tag: str = "") -> str:
+    """One live line per second: ``[w0] 3s  12,345 req/s  p50 ...``."""
+    prefix = f"[{tag}] " if tag else ""
+    return (
+        f"{prefix}{summary.second + 1}s  {summary.rps:,.0f} req/s  "
+        f"p50 {summary.p50_us:.1f}us  p99 {summary.p99_us:.1f}us  "
+        f"errors {summary.errors}"
+    )
 
 
 def render_text(
@@ -56,7 +68,7 @@ def render_text(
     if not w.closed_loop:
         head += f" rate={w.rate:g}/s"
     lines = [
-        f"{head}  {st.elapsed_s:.1f}s",
+        f"{head}  {st.elapsed_s:.1f}s" + ("  (interrupted)" if st.interrupted else ""),
         f"  requests   {st.requests}  ({m['rps']:.0f} req/s, "
         f"{m['mbps']:.1f} MB/s received)",
         f"  latency us p50 {m['p50_us']:.1f}  p90 {m['p90_us']:.1f}  "

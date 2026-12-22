@@ -122,6 +122,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
         "--chart", action="store_true", help="add latency and throughput charts"
     )
     out.add_argument("--ascii", action="store_true", help="ASCII-only charts")
+    out.add_argument(
+        "--progress", action="store_true", help="print a line per second to stderr"
+    )
 
 
 def _workload_from_args(args: argparse.Namespace) -> Workload:
@@ -160,7 +163,7 @@ def _write(path: Path | None, text: str) -> None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     workload = _workload_from_args(args)
-    stats = run_processes(workload)
+    stats = run_processes(workload, progress=args.progress)
     result = RunResult(workload, stats, name=args.name)
     if args.output is not None:
         # The file gets the requested format; the terminal still gets

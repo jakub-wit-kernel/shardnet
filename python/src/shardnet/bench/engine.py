@@ -29,6 +29,11 @@ With ``ramp`` set, slot ``i`` of ``n`` opens its first connection
 arrive at a steady rate. A ramp longer than the warm-up continues into
 the measurement, which the per-second series then shows.
 
+:meth:`Engine.stop` (bound to SIGINT by :func:`run_workload`) ends the
+run early; the shortened measurement is reported as usual. A
+``progress`` callback, if set, receives each second of the measurement
+as it completes, for live output.
+
 A sweeper task expires requests a quarter of the timeout at a time, so
 a timeout fires at most 25% late without a timer per request.
 """
@@ -38,6 +43,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import signal
+import threading
 import time
 from collections.abc import Callable
 
@@ -46,6 +53,7 @@ from shardnet.common.netutil import format_address
 
 from .conn import Clock, Conn, open_stream
 from .schedule import OpenLoop, Schedule
+from .series import SlotSummary
 from .stats import ErrorKind, Recorder, RecorderSnapshot
 from .udp import open_datagram
 from .wire import make_codec
@@ -123,6 +131,9 @@ class Engine:
         self._slots = [_Slot(self, i) for i in range(workload.conns)]
         self._open_loop: OpenLoop | None = None
         self._capacity = asyncio.Event()
+        self._stop = asyncio.Event()
+        self.interrupted = False
+        self.progress: Callable[[SlotSummary], None] | None = None
 
     @property
     def connections(self) -> list[Conn]:
@@ -212,6 +223,32 @@ class Engine:
         w = self.workload
         return self._start_ns + int(w.ramp * 1e9 * index / w.conns)
 
+    def stop(self) -> None:
+        """End the run early; what was measured so far is still reported."""
+        self.interrupted = True
+        self._stop.set()
+
+    async def _wait_until(self, at_ns: int) -> bool:
+        """Sleep until ``at_ns``; False if :meth:`stop` came first."""
+        delay = (at_ns - self.clock()) / 1e9
+        if self._stop.is_set():
+            return False
+        if delay <= 0:
+            return True
+        try:
+            await asyncio.wait_for(self._stop.wait(), delay)
+        except TimeoutError:
+            return True
+        return False
+
+    async def _report_progress(self, progress: Callable[[SlotSummary], None]) -> None:
+        """Hand each completed second of the measurement to ``progress``."""
+        second = 0
+        start = self.recorder.measure_start_ns
+        while await self._wait_until(start + (second + 1) * 1_000_000_000):
+            progress(self.recorder.series.summary(second))
+            second += 1
+
     async def sleep_until(self, at_ns: int) -> None:
         delay = (at_ns - self.clock()) / 1e9
         if delay > 0:
@@ -232,9 +269,13 @@ class Engine:
         if self._open_loop is not None:
             tasks.append(asyncio.create_task(self._pace(self._open_loop)))
         try:
-            await self.sleep_until(measure_at)
-            self.recorder.start_measuring()
-            await self.sleep_until(end_at)
+            if await self._wait_until(measure_at):
+                self.recorder.start_measuring()
+                log.info("warm-up done, measuring for %gs", w.duration)
+                if self.progress is not None:
+                    reporter = self._report_progress(self.progress)
+                    tasks.append(asyncio.create_task(reporter))
+                await self._wait_until(end_at)
             self.recorder.finish()
         finally:
             self.done = True
@@ -259,10 +300,30 @@ def run_workload(
     *,
     start_ns: int | None = None,
     engine_factory: Callable[[Workload], Engine] = Engine,
+    stop_on_sigint: bool = True,
+    progress: Callable[[SlotSummary], None] | None = None,
 ) -> RecorderSnapshot:
-    """Run ``workload`` in a fresh event loop (one worker process)."""
+    """Run ``workload`` in a fresh event loop (one worker process).
+
+    With ``stop_on_sigint``, Ctrl-C ends the run early and the partial
+    results are returned, as ``wrk`` does, instead of losing them all.
+    ``progress`` receives a summary of every completed second.
+    """
 
     async def main() -> RecorderSnapshot:
-        return await engine_factory(workload).run(start_ns)
+        engine = engine_factory(workload)
+        engine.progress = progress
+        loop = asyncio.get_running_loop()
+        handled = False
+        if stop_on_sigint and threading.current_thread() is threading.main_thread():
+            loop.add_signal_handler(signal.SIGINT, engine.stop)
+            handled = True
+        try:
+            snap = await engine.run(start_ns)
+        finally:
+            if handled:
+                loop.remove_signal_handler(signal.SIGINT)
+        snap.interrupted = engine.interrupted
+        return snap
 
     return asyncio.run(main())

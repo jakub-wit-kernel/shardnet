@@ -105,3 +105,11 @@ def test_from_dict_rejects_non_lists() -> None:
 def test_from_dict_respects_max_slots() -> None:
     data = [Slot(requests=i).to_dict() for i in range(10)]
     assert len(TimeSeries.from_dict(data, max_slots=4)) == 4
+
+
+def test_summary_of_a_missing_second_is_zero() -> None:
+    ts = TimeSeries()
+    ts.record(0, 1_000)
+    assert ts.summary(0).rps == 1
+    empty = ts.summary(5)
+    assert (empty.second, empty.rps, empty.p99_us, empty.errors) == (5, 0, 0, 0)

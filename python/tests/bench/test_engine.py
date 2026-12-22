@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 
 from shardnet.bench.engine import Engine, run_workload
+from shardnet.bench.series import SlotSummary
+from shardnet.bench.stats import Recorder
 from shardnet.bench.workload import Workload
 
 from . import servers
@@ -50,7 +53,7 @@ async def test_reconnects_after_the_server_closes() -> None:
     async with servers.Server(servers.echo_then_close(32 * 10)) as srv:
         snap = await Engine(workload(srv.port, depth=1)).run()
     assert srv.accepted > 2
-    assert snap.connects == srv.accepted
+    assert 2 < snap.connects <= srv.accepted  # the last may land after the end
     assert snap.requests > 10
 
 
@@ -172,3 +175,48 @@ async def test_open_loop_survives_refused_connections() -> None:
     snap = await Engine(workload(port, warmup=0, duration=0.1, rate=1000)).run()
     assert snap.requests == 0
     assert snap.errors["connect"] >= 1
+
+
+class StopAfter(Recorder):
+    """Stops its engine once ``n`` requests are recorded."""
+
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.n = n
+        self.engine: Engine | None = None
+
+    def record(self, latency_ns: int, now_ns: int, code: str = "ok") -> None:
+        super().record(latency_ns, now_ns, code)
+        if self.requests == self.n and self.engine is not None:
+            self.engine.stop()
+
+
+async def test_stop_ends_the_run_early_with_partial_results() -> None:
+    rec = StopAfter(20)
+    async with servers.Server(servers.echo) as srv:
+        engine = Engine(workload(srv.port, warmup=0, duration=30), recorder=rec)
+        rec.engine = engine
+        snap = await asyncio.wait_for(engine.run(), 5)
+    assert engine.interrupted
+    assert snap.requests >= 20
+    assert snap.elapsed_s < 5
+
+
+async def test_stop_during_warmup_measures_nothing() -> None:
+    async with servers.Server(servers.echo) as srv:
+        engine = Engine(workload(srv.port, warmup=30, duration=30))
+        engine.stop()
+        snap = await asyncio.wait_for(engine.run(), 5)
+    assert snap.requests == 0
+    assert snap.elapsed_s == 0
+
+
+async def test_progress_receives_each_completed_second() -> None:
+    seen: list[SlotSummary] = []
+    async with servers.Server(servers.echo) as srv:
+        engine = Engine(workload(srv.port, warmup=0, duration=1.2))
+        engine.progress = seen.append
+        snap = await engine.run()
+    assert [s.second for s in seen] == [0]
+    assert seen[0].rps == snap.series[0].requests
+    assert seen[0].rps > 0
