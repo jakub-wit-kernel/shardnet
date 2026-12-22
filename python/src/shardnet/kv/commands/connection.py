@@ -7,10 +7,8 @@ from typing import Any
 
 from ..errors import parse_int
 from ..registry import command
-from ..resp import ReplyError, SimpleString
+from ..resp import OK, ReplyError, SimpleString
 from ..session import Session
-
-OK = SimpleString(b"OK")
 
 
 @command("ping", -1, "fast pubsub")

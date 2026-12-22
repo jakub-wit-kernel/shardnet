@@ -28,6 +28,7 @@ from shardnet.common.errors import ShardnetError
 __all__ = [
     "CRLF",
     "NULL_ARRAY",
+    "OK",
     "Attributed",
     "BigNumber",
     "Push",
@@ -53,6 +54,9 @@ class SimpleString(bytes):
 
     def __repr__(self) -> str:
         return f"SimpleString({bytes(self)!r})"
+
+
+OK: Final = SimpleString(b"OK")
 
 
 class BigNumber(int):
