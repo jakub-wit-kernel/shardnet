@@ -126,3 +126,13 @@ def test_snapshot_defaults_include_every_error_kind() -> None:
 def test_from_dict_rejects_malformed_input(bad: dict[str, object]) -> None:
     with pytest.raises(ValueError, match=r"\S"):
         RecorderSnapshot.from_dict(bad)
+
+
+def test_merge_keeps_the_first_error_message() -> None:
+    a = RecorderSnapshot()
+    b = RecorderSnapshot(last_error="connect: refused")
+    a.merge(b)
+    assert a.last_error == "connect: refused"
+    a.merge(RecorderSnapshot(last_error="other"))
+    assert a.last_error == "connect: refused"
+    assert RecorderSnapshot.from_dict(a.to_dict()).last_error == "connect: refused"

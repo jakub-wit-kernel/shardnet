@@ -75,8 +75,10 @@ class StreamConn(asyncio.Protocol):
         *,
         timeout_ns: int,
         clock: Clock = time.monotonic_ns,
+        registry: set[Conn] | None = None,
     ) -> None:
         self._codec = codec
+        self._registry = registry
         self._parser = codec.new_parser()
         self._recorder = recorder
         self._listener = listener
@@ -131,6 +133,8 @@ class StreamConn(asyncio.Protocol):
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.Transport, transport)
         self._alive = True
+        if self._registry is not None:
+            self._registry.add(self)
 
     def data_received(self, data: bytes) -> None:
         now = self._clock()
@@ -161,6 +165,8 @@ class StreamConn(asyncio.Protocol):
                 self._recorder.record_error(ErrorKind.CLOSED, now)
         self._inflight.clear()
         self._transport = None
+        if self._registry is not None:
+            self._registry.discard(self)
         if was_alive:
             self._listener.on_closed(self)
 
@@ -204,14 +210,25 @@ async def open_stream(
     request_timeout: float,
     connect_timeout: float,
     clock: Clock = time.monotonic_ns,
+    registry: set[Conn] | None = None,
 ) -> StreamConn:
-    """Connect a :class:`StreamConn`; raises ``OSError`` or ``TimeoutError``."""
+    """Connect a :class:`StreamConn`; raises ``OSError`` or ``TimeoutError``.
+
+    ``registry`` receives the connection as soon as the socket is up,
+    so the caller can close it even if this coroutine is cancelled
+    between the connect and the return.
+    """
     loop = asyncio.get_running_loop()
     timeout_ns = int(request_timeout * 1e9)
     _, conn = await asyncio.wait_for(
         loop.create_connection(
             lambda: StreamConn(
-                codec, recorder, listener, timeout_ns=timeout_ns, clock=clock
+                codec,
+                recorder,
+                listener,
+                timeout_ns=timeout_ns,
+                clock=clock,
+                registry=registry,
             ),
             host,
             port,

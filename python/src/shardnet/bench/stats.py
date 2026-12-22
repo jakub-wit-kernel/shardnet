@@ -144,6 +144,7 @@ class RecorderSnapshot:
         "elapsed_s",
         "errors",
         "hist",
+        "last_error",
         "lost",
         "requests",
         "series",
@@ -160,8 +161,10 @@ class RecorderSnapshot:
         codes: Mapping[str, int] | None = None,
         hist: Histogram | None = None,
         series: TimeSeries | None = None,
+        last_error: str = "",
     ) -> None:
         self.elapsed_s = elapsed_s
+        self.last_error = last_error
         self.requests = requests
         self.bytes = bytes
         self.lost = lost
@@ -190,6 +193,7 @@ class RecorderSnapshot:
             self.codes[k] = self.codes.get(k, 0) + v
         self.hist.merge(other.hist)
         self.series.merge(other.series)
+        self.last_error = self.last_error or other.last_error
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -201,6 +205,7 @@ class RecorderSnapshot:
             "codes": dict(self.codes),
             "hist": self.hist.to_dict(),
             "series": self.series.to_dict(),
+            "last_error": self.last_error,
         }
 
     @classmethod
@@ -215,6 +220,7 @@ class RecorderSnapshot:
                 codes={str(k): int(v) for k, v in data.get("codes", {}).items()},
                 hist=Histogram.from_dict(data.get("hist", {})),
                 series=TimeSeries.from_dict(data.get("series", [])),
+                last_error=str(data.get("last_error", "")),
             )
         except (AttributeError, TypeError) as e:
             raise ValueError(f"malformed stats: {e}") from None

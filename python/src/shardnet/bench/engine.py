@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run one workload on the current event loop.
+
+The engine owns ``conns`` connection slots. Each slot connects, hands
+its connection to the load model, waits for it to close, and reconnects
+with exponential backoff until the run ends; a failed connect counts as
+a ``connect`` error. Connections are replaced rather than repaired
+because a stream that timed out or carried a malformed reply cannot be
+trusted again.
+
+Timeline, on the monotonic clock: the run starts at ``start_ns``
+(possibly shared with sibling worker processes), measurement begins
+``warmup`` seconds later and lasts ``duration`` seconds. Replies outside
+that window are not recorded, as in ``snbench``.
+
+The closed loop lives here: every freed pipeline slot is refilled at
+once, so each connection always has ``depth`` requests in flight.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import time
+from collections.abc import Callable
+
+from shardnet.common.log import get_logger
+from shardnet.common.netutil import format_address
+
+from .conn import Clock, Conn, open_stream
+from .stats import ErrorKind, Recorder, RecorderSnapshot
+from .wire import make_codec
+from .wire.base import Codec
+from .workload import Workload
+
+__all__ = ["Engine", "run_workload"]
+
+log = get_logger("bench")
+
+_BACKOFF_MIN = 0.01
+_BACKOFF_MAX = 1.0
+
+
+class _Slot:
+    """One logical connection that is reopened whenever it closes."""
+
+    def __init__(self, engine: Engine, index: int) -> None:
+        self.engine = engine
+        self.index = index
+        self.conn: Conn | None = None
+        self.closed = asyncio.Event()
+
+    # ConnListener
+    def on_capacity(self, conn: Conn, freed: int) -> None:
+        self.engine.on_capacity(conn, freed)
+
+    def on_closed(self, conn: Conn) -> None:
+        self.closed.set()
+
+    async def run(self) -> None:
+        engine = self.engine
+        backoff = _BACKOFF_MIN
+        while not engine.done:
+            self.closed.clear()
+            try:
+                conn = await engine.connect(self)
+            except (OSError, TimeoutError) as e:
+                engine.connect_failed(e)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, _BACKOFF_MAX)
+                continue
+            backoff = _BACKOFF_MIN
+            self.conn = conn
+            try:
+                engine.on_connected(conn)
+                await self.closed.wait()
+            finally:
+                self.conn = None
+                conn.close()
+
+
+class Engine:
+    """Drives one workload's connections in the running event loop."""
+
+    def __init__(
+        self,
+        workload: Workload,
+        *,
+        recorder: Recorder | None = None,
+        codec: Codec | None = None,
+        clock: Clock = time.monotonic_ns,
+    ) -> None:
+        self.workload = workload
+        self.clock = clock
+        self.recorder = recorder if recorder is not None else Recorder(clock)
+        self.codec = codec if codec is not None else make_codec(workload)
+        self.done = False
+        self.last_error = ""
+        self._open: set[Conn] = set()  # every live connection, even orphans
+        self._slots = [_Slot(self, i) for i in range(workload.conns)]
+
+    @property
+    def connections(self) -> list[Conn]:
+        """Connections currently open."""
+        return list(self._open)
+
+    async def connect(self, slot: _Slot) -> Conn:
+        w = self.workload
+        return await open_stream(
+            w.host,
+            w.port,
+            self.codec,
+            self.recorder,
+            slot,
+            request_timeout=w.timeout,
+            connect_timeout=w.connect_timeout,
+            clock=self.clock,
+            registry=self._open,
+        )
+
+    def connect_failed(self, exc: BaseException) -> None:
+        if isinstance(exc, TimeoutError):
+            reason = "timed out"
+        elif isinstance(exc, OSError) and exc.errno:
+            reason = os.strerror(exc.errno)
+        else:
+            reason = str(exc) or type(exc).__name__
+        w = self.workload
+        self.last_error = f"connect to {format_address(w.host, w.port)}: {reason}"
+        self.recorder.record_error(ErrorKind.CONNECT)
+
+    def on_connected(self, conn: Conn) -> None:
+        conn.send(self.clock(), self.workload.effective_depth)
+
+    def on_capacity(self, conn: Conn, freed: int) -> None:
+        if not self.done and conn.alive:
+            conn.send(self.clock(), freed)
+
+    async def _sleep_until(self, at_ns: int) -> None:
+        delay = (at_ns - self.clock()) / 1e9
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    async def run(self, start_ns: int | None = None) -> RecorderSnapshot:
+        """Run warm-up and measurement; return this worker's totals."""
+        w = self.workload
+        start = self.clock() if start_ns is None else start_ns
+        measure_at = start + int(w.warmup * 1e9)
+        end_at = measure_at + int(w.duration * 1e9)
+        tasks = [asyncio.create_task(s.run()) for s in self._slots]
+        try:
+            await self._sleep_until(measure_at)
+            self.recorder.start_measuring()
+            await self._sleep_until(end_at)
+            self.recorder.finish()
+        finally:
+            self.done = True
+            for conn in list(self._open):
+                conn.close()
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if self.recorder.elapsed_s >= 1:
+            self.recorder.series.truncate(int(self.recorder.elapsed_s))
+        snap = self.recorder.snapshot()
+        snap.last_error = self.last_error
+        return snap
+
+
+def run_workload(
+    workload: Workload,
+    *,
+    start_ns: int | None = None,
+    engine_factory: Callable[[Workload], Engine] = Engine,
+) -> RecorderSnapshot:
+    """Run ``workload`` in a fresh event loop (one worker process)."""
+
+    async def main() -> RecorderSnapshot:
+        return await engine_factory(workload).run(start_ns)
+
+    return asyncio.run(main())

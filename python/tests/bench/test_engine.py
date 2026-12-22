@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import dataclasses
+
+from shardnet.bench.engine import Engine, run_workload
+from shardnet.bench.workload import Workload
+
+from . import servers
+
+FAST = Workload(conns=2, depth=4, size=32, duration=0.2, warmup=0.05)
+
+
+def workload(port: int, **changes: object) -> Workload:
+    return dataclasses.replace(FAST, port=port, **changes)  # type: ignore[arg-type]
+
+
+async def test_closed_loop_keeps_depth_requests_in_flight() -> None:
+    async with servers.Server(servers.echo) as srv:
+        engine = Engine(workload(srv.port))
+        snap = await engine.run()
+    assert snap.requests > 50
+    assert snap.bytes == snap.requests * 32
+    assert snap.error_total == 0
+    assert snap.codes == {"ok": snap.requests}
+    assert 0.19 < snap.elapsed_s < 0.4
+    assert srv.accepted == 2
+    assert snap.hist.total == snap.requests
+
+
+async def test_connections_are_closed_after_the_run() -> None:
+    async with servers.Server(servers.echo) as srv:
+        engine = Engine(workload(srv.port))
+        await engine.run()
+        assert engine.connections == []
+        assert engine.done
+
+
+async def test_refused_connections_count_connect_errors() -> None:
+    async with servers.Server(servers.echo) as srv:
+        port = srv.port
+    snap = await Engine(workload(port, warmup=0)).run()
+    assert snap.requests == 0
+    assert snap.errors["connect"] >= 2
+    assert "refused" in snap.last_error.lower()
+
+
+async def test_reconnects_after_the_server_closes() -> None:
+    async with servers.Server(servers.echo_then_close(32 * 10)) as srv:
+        snap = await Engine(workload(srv.port, depth=1)).run()
+    assert srv.accepted > 2
+    assert snap.requests > 10
+
+
+async def test_http_status_codes_are_counted() -> None:
+    async with servers.Server(servers.http_responder(404, b"missing")) as srv:
+        snap = await Engine(workload(srv.port, proto="http", depth=2)).run()
+    assert snap.requests > 0
+    assert snap.codes == {"404": snap.requests}
+    assert snap.error_total == 0
+
+
+async def test_resp_mix_against_a_fake_store() -> None:
+    async with servers.Server(servers.resp_store) as srv:
+        w = workload(srv.port, proto="resp", resp_ops="get=1,set=1", keyspace=4)
+        snap = await Engine(w).run()
+    assert snap.error_total == 0
+    assert set(snap.codes) <= {"ok", "bulk", "nil"}
+    assert snap.codes["ok"] > 0
+    assert snap.codes["bulk"] > 0
+
+
+async def test_line_protocol() -> None:
+    handler = servers.line_server(lambda line: b"PONG" if line == b"PING" else b"ERR")
+    async with servers.Server(handler) as srv:
+        snap = await Engine(workload(srv.port, proto="line", line="PING")).run()
+    assert snap.requests > 0
+    assert snap.codes == {"ok": snap.requests}
+
+
+def test_run_workload_uses_a_fresh_loop() -> None:
+    snap = run_workload(workload(1, warmup=0, duration=0.05, connect_timeout=0.2))
+    assert snap.requests == 0
+    assert snap.errors["connect"] >= 1
