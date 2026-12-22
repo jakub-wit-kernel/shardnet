@@ -64,9 +64,14 @@ async def test_linger_batches_records(broker: Broker, bootstrap: str) -> None:
 
 
 async def test_max_batch_bytes_splits_batches(broker: Broker, bootstrap: str) -> None:
-    async with Producer(bootstrap, linger_ms=1000, max_batch_bytes=1024) as producer:
+    # The linger is far longer than the test: only a full batch is sent
+    # early, and close() flushes the partial one at the end.
+    async with Producer(bootstrap, linger_ms=60_000, max_batch_bytes=1024) as producer:
         futures = [await producer.send("t", b"x" * 100, partition=2) for _ in range(30)]
-        await asyncio.gather(*futures)
+        async with asyncio.timeout(5):
+            await futures[0]
+        assert not futures[-1].done()
+    await asyncio.gather(*futures)
     assert batch_count(broker, "t", 2) >= 3
     assert len(stored(broker, "t", 2)) == 30
 
