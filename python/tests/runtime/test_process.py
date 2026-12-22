@@ -17,7 +17,7 @@ from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.control import ControlChannel
 from shardnet.runtime.echo import EchoHandler
 from shardnet.runtime.process import reset_after_fork, serve_worker
-from shardnet.runtime.stats import Stats
+from shardnet.runtime.stats import Stats, WorkerReport
 
 from .netutil import HOST, connect, echo_once, read_until_eof
 
@@ -72,9 +72,10 @@ async def test_answers_stats_requests() -> None:
         assert reply["op"] == "stats"
         assert reply["seq"] == 11
         assert reply["worker"] == 3
-        st = Stats.from_dict(reply["stats"])
-        assert st.accepted == 1
-        assert st.bytes_in == 5
+        report = WorkerReport.from_dict(reply)
+        assert report.stats.accepted == 1
+        assert report.stats.bytes_in == 5
+        assert report.lifetimes.total == report.stats.closed
 
 
 async def test_stop_drains_and_reports_final_stats() -> None:

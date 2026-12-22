@@ -47,7 +47,7 @@ from .config import RuntimeConfig
 from .control import ControlChannel
 from .handler import HandlerSpec
 from .process import reset_after_fork, run_worker_process
-from .stats import Stats, aggregate
+from .stats import Stats, WorkerReport, aggregate
 
 __all__ = ["RestartPolicy", "Supervisor", "WorkerInfo", "WorkerStartError"]
 
@@ -110,9 +110,11 @@ class _Slot:
         self.restart: asyncio.Task[None] | None = None
         self.ready: asyncio.Future[dict[str, object]] = loop.create_future()
         self.exited: asyncio.Future[int] = loop.create_future()
-        self.pending: dict[int, asyncio.Future[Stats]] = {}
-        self.last_stats = Stats()
-        self.retired = Stats()
+        self.pending: dict[int, asyncio.Future[None]] = {}
+        self.last = WorkerReport()
+        """The current process's latest report."""
+        self.retired = WorkerReport()
+        """Counters and lifetimes of the slot's dead processes."""
         self.crashes: deque[float] = deque()
         self.restarts = 0
         self.given_up = False
@@ -226,42 +228,35 @@ class Supervisor:
 
     # ---- stats ---------------------------------------------------------------
 
-    async def collect_stats(self, within: float = 1.0) -> list[Stats]:
-        """Fresh per-worker stats, in worker order.
+    async def collect_reports(self, within: float = 1.0) -> list[WorkerReport]:
+        """Fresh per-worker reports, in worker order.
 
-        Each slot's figure includes the counters of its dead incarnations.
-        A worker that does not answer within ``within`` seconds is
-        represented by its last report.
+        Each slot's report includes the counters and lifetimes of its dead
+        incarnations. A worker that does not answer within ``within``
+        seconds is represented by its last report.
         """
-        waits: dict[int, asyncio.Future[Stats]] = {}
+        waits: list[asyncio.Future[None]] = []
         for slot in self._slots:
             if slot.channel is None or not slot.ready.done():
                 continue
             self._seq += 1
-            fut: asyncio.Future[Stats] = slot.loop.create_future()
-            slot.pending[self._seq] = fut
+            fut: asyncio.Future[None] = slot.loop.create_future()
             try:
                 slot.channel.send_nowait({"op": "stats", "seq": self._seq})
             except (ConnectionError, RuntimeError):
-                del slot.pending[self._seq]
                 continue
-            waits[slot.index] = fut
+            slot.pending[self._seq] = fut
+            waits.append(fut)
         if waits:
-            await asyncio.wait(waits.values(), timeout=within)
-        out = []
+            await asyncio.wait(waits, timeout=within)
         for slot in self._slots:
-            fut_or_none = waits.get(slot.index)
-            if (
-                fut_or_none is not None
-                and fut_or_none.done()
-                and not fut_or_none.cancelled()
-            ):
-                with contextlib.suppress(Exception):
-                    slot.last_stats = fut_or_none.result()
-            for seq in [s for s, f in slot.pending.items() if f is fut_or_none]:
+            for seq in [n for n, f in slot.pending.items() if f in waits]:
                 del slot.pending[seq]
-            out.append(slot.retired + slot.last_stats)
-        return out
+        return [slot.retired + slot.last for slot in self._slots]
+
+    async def collect_stats(self, within: float = 1.0) -> list[Stats]:
+        """Per-worker stats from :meth:`collect_reports`."""
+        return [report.stats for report in await self.collect_reports(within)]
 
     async def stats(self) -> Stats:
         """Aggregate of :meth:`collect_stats`."""
@@ -354,8 +349,8 @@ class Supervisor:
 
     def _reaped(self, slot: _Slot, pid: int, code: int) -> None:
         slot.pid = None
-        slot.retired.add(slot.last_stats.counters_only())
-        slot.last_stats = Stats()
+        slot.retired = slot.retired + slot.last.retire()
+        slot.last = WorkerReport()
         self._close_channel(slot)
         if not slot.ready.done():
             slot.ready.set_exception(
@@ -440,15 +435,14 @@ class Supervisor:
                 if not slot.ready.done():
                     slot.ready.set_result(msg)
             elif op == "stats":
-                stats = Stats.from_dict(_mapping(msg.get("stats")))
-                slot.last_stats = stats
+                slot.last = WorkerReport.from_dict(msg)
                 seq = msg.get("seq")
                 if seq is not None:
                     fut = slot.pending.pop(_int(seq), None)
                     if fut is not None and not fut.done():
-                        fut.set_result(stats)
+                        fut.set_result(None)
             elif op == "stopped":
-                slot.last_stats = Stats.from_dict(_mapping(msg.get("stats")))
+                slot.last = WorkerReport.from_dict(msg)
             else:
                 log.warning("worker %d: unknown op %r", slot.index, op)
         except ValueError as e:
@@ -532,10 +526,4 @@ def _port(msg: dict[str, object], key: str) -> int | None:
 def _int(value: object) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError("seq must be an integer")
-    return value
-
-
-def _mapping(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError("stats must be an object")
     return value

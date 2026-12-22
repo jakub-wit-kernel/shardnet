@@ -14,12 +14,13 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from shardnet.common.histogram import Histogram
 from shardnet.common.log import get_logger
 
 from .config import RuntimeConfig
 from .handler import Handler
 from .idle import IdleList
-from .stats import Stats
+from .stats import Stats, WorkerReport
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -49,6 +50,8 @@ class Shard:
         self.config = config
         self.clock = clock
         self.stats = Stats()
+        self.lifetimes = Histogram()
+        """Microseconds from accept to close of every closed connection."""
         self.live: IdleList[Connection] = IdleList()
         # Every read lands here; only unconsumed bytes are ever copied.
         self.scratch = memoryview(bytearray(config.read_chunk))
@@ -96,6 +99,8 @@ class Shard:
         if self.live.remove(conn):
             self.stats.closed += 1
             self.stats.bytes_out += flushed
+            lifetime = self.clock() - conn.opened_at
+            self.lifetimes.record(max(0, round(lifetime * 1e6)))
             if not self.live and self._empty is not None:
                 self._empty.set()
 
@@ -152,6 +157,12 @@ class Shard:
         self._timer = None
         self.sweep_idle(self.clock())
         self._arm()
+
+    def report(self) -> WorkerReport:
+        """A snapshot of the stats and a copy of the lifetime histogram."""
+        hist = Histogram()
+        hist.merge(self.lifetimes)
+        return WorkerReport(self.snapshot(), hist)
 
     def snapshot(self) -> Stats:
         """Counters plus the gauges measured from live connections now."""

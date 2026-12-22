@@ -145,7 +145,7 @@ async def serve_worker(
         await worker.stop(drain)
         with contextlib.suppress(ConnectionError):
             await channel.send(
-                {"op": "stopped", "worker": index, "stats": worker.stats().to_dict()}
+                {"op": "stopped", "worker": index, **worker.report().to_dict()}
             )
     finally:
         await worker.stop(0.0)
@@ -199,7 +199,7 @@ def _stats_message(worker: Worker, seq: object) -> dict[str, object]:
         "op": "stats",
         "seq": seq,
         "worker": worker.index,
-        "stats": worker.stats().to_dict(),
+        **worker.report().to_dict(),
     }
 
 

@@ -15,10 +15,11 @@ from typing import Any
 import pytest
 
 from shardnet.common.errors import ConfigError
+from shardnet.common.histogram import Histogram as LogLinear
 from shardnet.common.lifecycle import Service
 from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.echo import EchoHandler
-from shardnet.runtime.stats import Stats
+from shardnet.runtime.stats import Stats, WorkerReport
 from shardnet.runtime.supervisor import RestartPolicy, Supervisor, _Slot
 
 from .netutil import connect, echo_once, eventually, read_until_eof
@@ -225,13 +226,17 @@ async def test_a_dead_workers_counters_are_retired_not_lost() -> None:
     slot = _Slot(0, loop)
     sup._slots = [slot]
     slot.pid = 12345
-    slot.last_stats = Stats(accepted=7, closed=5, active=2, pending_out=100)
+    stats = Stats(accepted=7, closed=5, active=2, pending_out=100)
+    slot.last = WorkerReport(stats, LogLinear([10, 20]))
     sup._reaped(slot, 12345, 3)
     assert slot.pid is None
     assert slot.exited.result() == 3
-    assert slot.retired == Stats(accepted=7, closed=5)
-    slot.last_stats = Stats(accepted=1, active=1)
+    assert slot.retired.stats == Stats(accepted=7, closed=5)
+    assert slot.retired.lifetimes.total == 2
+    slot.last = WorkerReport(Stats(accepted=1, active=1), LogLinear([30]))
     assert await sup.collect_stats() == [Stats(accepted=8, closed=5, active=1)]
+    (report,) = await sup.collect_reports()
+    assert report.lifetimes.total == 3
 
 
 async def test_crashes_outside_the_window_are_forgotten() -> None:
@@ -270,8 +275,9 @@ async def test_unsolicited_reports_update_the_last_known_stats() -> None:
     slot = _Slot(0, asyncio.get_running_loop())
     sup._slots = [slot]
     sup._dispatch(slot, {"op": "stats", "seq": None, "stats": {"accepted": 4}})
-    assert slot.last_stats == Stats(accepted=4)
+    assert slot.last.stats == Stats(accepted=4)
     sup._dispatch(slot, {"op": "stats", "seq": None, "stats": {"accepted": -1}})
+    sup._dispatch(slot, {"op": "stats", "seq": None, "stats": {}, "lifetimes": 5})
     sup._dispatch(slot, {"op": "stats", "seq": "x", "stats": {"accepted": 5}})
     sup._dispatch(slot, {"op": "mystery"})
-    assert slot.last_stats.accepted == 5
+    assert slot.last.stats.accepted == 5

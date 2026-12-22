@@ -27,7 +27,7 @@ from .config import RuntimeConfig
 from .connection import Connection
 from .handler import Handler, overrides
 from .shard import Shard
-from .stats import Stats
+from .stats import Stats, WorkerReport
 from .udp import DatagramEndpoint
 
 __all__ = ["Worker"]
@@ -97,6 +97,10 @@ class Worker:
 
     def stats(self) -> Stats:
         return self.shard.snapshot()
+
+    def report(self) -> WorkerReport:
+        """Stats plus the connection lifetime histogram."""
+        return self.shard.report()
 
     async def start(self) -> None:
         """Bind the sockets and begin serving. Call once."""

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from shardnet.common.histogram import Histogram as LogLinear
 from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.echo import EchoHandler
 from shardnet.runtime.exporter import STATS_METRICS, RuntimeExporter
 from shardnet.runtime.metrics import Registry
 from shardnet.runtime.server import Server
-from shardnet.runtime.stats import Stats
+from shardnet.runtime.stats import Stats, WorkerReport
 
 from .netutil import HOST, echo_once, eventually
 
@@ -25,7 +26,12 @@ def test_renders_one_series_per_worker() -> None:
     reg = Registry()
     exporter = RuntimeExporter()
     exporter.install(reg)
-    exporter.update([Stats(accepted=3, active=1), Stats(accepted=4, pending_out=10)])
+    exporter.update(
+        [
+            WorkerReport(Stats(accepted=3, active=1)),
+            WorkerReport(Stats(accepted=4, pending_out=10)),
+        ]
+    )
     text = reg.render()
     assert "# TYPE shardnet_connections_accepted_total counter\n" in text
     assert 'shardnet_connections_accepted_total{worker="0"} 3\n' in text
@@ -45,10 +51,10 @@ def test_nothing_to_report_yet_still_declares_families() -> None:
 async def test_refresh_pulls_from_the_source() -> None:
     calls = 0
 
-    async def source() -> Sequence[Stats]:
+    async def source() -> Sequence[WorkerReport]:
         nonlocal calls
         calls += 1
-        return [Stats(udp_in=calls)]
+        return [WorkerReport(Stats(udp_in=calls))]
 
     exporter = RuntimeExporter(source)
     await exporter.refresh()
@@ -62,7 +68,7 @@ async def test_exports_a_live_server() -> None:
     await server.start()
     try:
         reg = Registry()
-        exporter = RuntimeExporter(server.collect_stats)
+        exporter = RuntimeExporter(server.collect_reports)
         exporter.install(reg)
         await echo_once(server.tcp_port, b"metered")
         await eventually(lambda: server.stats().closed == 1)
@@ -75,5 +81,36 @@ async def test_exports_a_live_server() -> None:
         ]
         assert len(received) == 2
         assert sum(int(line.rsplit(" ", 1)[1]) for line in received) == 7
+        counts = [
+            int(line.rsplit(" ", 1)[1])
+            for line in text.splitlines()
+            if line.startswith("shardnet_connection_duration_seconds_count{")
+        ]
+        assert sum(counts) == 1
     finally:
         await server.stop()
+
+
+def test_connection_durations_are_a_histogram_per_worker() -> None:
+    reg = Registry()
+    exporter = RuntimeExporter()
+    exporter.install(reg)
+    # Lifetimes are recorded in microseconds: 2 ms, 2 ms and 30 s.
+    exporter.update(
+        [
+            WorkerReport(Stats(closed=2), LogLinear([2000, 2000])),
+            WorkerReport(Stats(closed=1), LogLinear([30_000_000])),
+        ]
+    )
+    text = reg.render()
+    assert "# TYPE shardnet_connection_duration_seconds histogram\n" in text
+    assert (
+        'shardnet_connection_duration_seconds_bucket{worker="0",le="0.01"} 2\n'
+    ) in text
+    assert (
+        'shardnet_connection_duration_seconds_bucket{worker="1",le="10"} 0\n'
+    ) in text
+    assert (
+        'shardnet_connection_duration_seconds_bucket{worker="1",le="60"} 1\n'
+    ) in text
+    assert 'shardnet_connection_duration_seconds_count{worker="0"} 2\n' in text

@@ -53,6 +53,7 @@ class Connection(asyncio.BufferedProtocol):
 
     __slots__ = (
         "_in",
+        "_opened",
         "_peer_eof",
         "_queued",
         "_read_paused",
@@ -70,6 +71,7 @@ class Connection(asyncio.BufferedProtocol):
         self._state = State.OPEN
         self._in: bytearray | None = None
         self._queued = 0
+        self._opened = 0.0
         self._read_paused = False
         self._peer_eof = False
         self.id = 0
@@ -113,6 +115,11 @@ class Connection(asyncio.BufferedProtocol):
     def read_paused(self) -> bool:
         """Whether backpressure has stopped reading from the peer."""
         return self._read_paused
+
+    @property
+    def opened_at(self) -> float:
+        """When the connection was accepted, on the worker's clock."""
+        return self._opened
 
     @property
     def bytes_queued(self) -> int:
@@ -188,6 +195,7 @@ class Connection(asyncio.BufferedProtocol):
         transport.set_write_buffer_limits(high=limit, low=limit // 2)
         self.id = shard.next_id()
         self.peer = transport.get_extra_info("peername")
+        self._opened = shard.clock()
         shard.register(self)
         log.debug("conn %x open peer=%s", self.id, self.peer)
         try:

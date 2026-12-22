@@ -5,6 +5,9 @@ Each worker owns one :class:`Stats` and is its only writer, so updates are
 plain attribute increments. Aggregation sums workers' snapshots; in
 multi-process mode the snapshots travel as JSON (:meth:`Stats.to_dict`).
 
+A :class:`WorkerReport` pairs a worker's counters with a histogram of
+its connections' lifetimes, which merges exactly across processes.
+
 ``active`` and ``pending_out`` are gauges: they describe the present, not
 a history. When a worker process dies, its gauges die with it, but its
 counters still belong in the totals (:meth:`Stats.counters_only`).
@@ -16,7 +19,9 @@ import dataclasses
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
-__all__ = ["Stats", "aggregate"]
+from shardnet.common.histogram import Histogram
+
+__all__ = ["Stats", "WorkerReport", "aggregate"]
 
 
 @dataclasses.dataclass(slots=True)
@@ -111,3 +116,44 @@ def aggregate(stats: Iterable[Stats]) -> Stats:
     for s in stats:
         total.add(s)
     return total
+
+
+@dataclasses.dataclass(slots=True)
+class WorkerReport:
+    """A worker's counters and the lifetimes of its closed connections."""
+
+    stats: Stats = dataclasses.field(default_factory=Stats)
+    lifetimes: Histogram = dataclasses.field(default_factory=Histogram)
+    """Microseconds from accept to close, one sample per closed connection."""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"stats": self.stats.to_dict(), "lifetimes": self.lifetimes.to_dict()}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorkerReport:
+        """Parse :meth:`to_dict` output; a missing histogram is empty."""
+        stats = data.get("stats")
+        lifetimes = data.get("lifetimes")
+        if not isinstance(stats, Mapping):
+            raise ValueError("report needs a stats object")
+        if lifetimes is not None and not isinstance(lifetimes, Mapping):
+            raise ValueError("lifetimes must be an object")
+        try:
+            hist = Histogram.from_dict(lifetimes) if lifetimes else Histogram()
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"bad lifetimes histogram: {e}") from None
+        return cls(Stats.from_dict(stats), hist)
+
+    def retire(self) -> WorkerReport:
+        """What outlives the worker: its counters and lifetimes, no gauges."""
+        hist = Histogram()
+        hist.merge(self.lifetimes)
+        return WorkerReport(self.stats.counters_only(), hist)
+
+    def __add__(self, other: WorkerReport) -> WorkerReport:
+        if not isinstance(other, WorkerReport):
+            return NotImplemented
+        hist = Histogram()
+        hist.merge(self.lifetimes)
+        hist.merge(other.lifetimes)
+        return WorkerReport(self.stats + other.stats, hist)

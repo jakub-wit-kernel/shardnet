@@ -11,10 +11,11 @@ op             direction  meaning
 ``ready``      w -> s     sockets bound; carries ``pid``, ``tcp_port``,
                           ``udp_port``
 ``stats``      s -> w     request; ``seq`` identifies the request
-``stats``      w -> s     reply with the same ``seq`` and a ``stats`` object,
-                          or an unsolicited report with ``seq`` null
+``stats``      w -> s     reply with the same ``seq``, a ``stats`` object and
+                          a ``lifetimes`` histogram; ``seq`` is null in an
+                          unsolicited report
 ``stop``       s -> w     drain for ``drain`` seconds, then exit
-``stopped``    w -> s     final ``stats`` just before a clean exit
+``stopped``    w -> s     final report just before a clean exit
 =============  =========  =================================================
 
 Both ends are trusted, but lines are still bounded so that a bug on one

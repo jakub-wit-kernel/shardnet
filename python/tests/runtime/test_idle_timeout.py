@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.connection import Connection, State
 from shardnet.runtime.shard import Shard
@@ -119,3 +121,20 @@ async def test_timer_rearms_after_the_list_empties() -> None:
             assert await read_until_eof(reader) == b""
             writer.close()
             await eventually(lambda n=expected: w.stats().timeouts == n)
+
+
+def test_lifetimes_of_closed_connections_are_recorded() -> None:
+    clock = Clock()
+    shard = Shard(0, RecordingHandler(), RuntimeConfig(), clock=clock)
+    first, second = open_conns(shard, 2, clock)  # opened at 100 and 101
+    clock.now = 103.5
+    first.reset()
+    clock.now = 104.0
+    second.reset()
+    report = shard.report()
+    assert report.stats.closed == 2
+    assert report.lifetimes.total == 2
+    assert report.lifetimes.min == pytest.approx(3_000_000, rel=0.01)
+    assert report.lifetimes.max == pytest.approx(3_500_000, rel=0.01)
+    shard.lifetimes.reset()
+    assert report.lifetimes.total == 2

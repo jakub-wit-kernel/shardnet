@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from shardnet.runtime.stats import Stats, aggregate
+from shardnet.common.histogram import Histogram
+from shardnet.runtime.stats import Stats, WorkerReport, aggregate
 
 
 def test_fields_match_the_c_sn_stats_struct() -> None:
@@ -81,3 +82,52 @@ def test_format_matches_snserver_line() -> None:
         "active=3 accepted=1 rejected=2 timeouts=4 in=5 out=6 pending_out=7 "
         "pauses=8 udp_in=9 udp_out=10 udp_dropped=11"
     )
+
+
+# ---- worker reports ---------------------------------------------------------
+
+
+def test_report_round_trip() -> None:
+    report = WorkerReport(Stats(accepted=2, closed=2), Histogram([150, 4000]))
+    back = WorkerReport.from_dict(report.to_dict())
+    assert back == report
+
+
+def test_report_without_lifetimes_is_accepted() -> None:
+    report = WorkerReport.from_dict({"stats": {"closed": 1}})
+    assert report.stats.closed == 1
+    assert report.lifetimes.total == 0
+
+
+@pytest.mark.parametrize(
+    ("data", "match"),
+    [
+        ({}, "needs a stats object"),
+        ({"stats": 5}, "needs a stats object"),
+        ({"stats": {}, "lifetimes": []}, "must be an object"),
+        ({"stats": {}, "lifetimes": {"total": 1, "counts": {"0": "x"}}}, "bad"),
+        ({"stats": {}, "lifetimes": {"total": 2, "counts": {"0": 1}}}, "bad"),
+        ({"stats": {}, "lifetimes": {"total": 1, "counts": {"99999": 1}}}, "bad"),
+    ],
+)
+def test_bad_reports_raise_value_error(data: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        WorkerReport.from_dict(data)
+
+
+def test_retire_keeps_counters_and_lifetimes() -> None:
+    report = WorkerReport(Stats(accepted=3, active=2), Histogram([7]))
+    retired = report.retire()
+    assert retired.stats == Stats(accepted=3)
+    assert retired.lifetimes.total == 1
+    report.lifetimes.record(9)
+    assert retired.lifetimes.total == 1
+
+
+def test_reports_add_up() -> None:
+    a = WorkerReport(Stats(closed=1), Histogram([10]))
+    b = WorkerReport(Stats(closed=2), Histogram([20, 30]))
+    total = a + b
+    assert total.stats.closed == 3
+    assert total.lifetimes.total == 3
+    assert a.lifetimes.total == 1

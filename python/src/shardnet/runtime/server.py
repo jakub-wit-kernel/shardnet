@@ -23,7 +23,7 @@ from shardnet.common.log import get_logger, set_worker_tag
 
 from .config import RuntimeConfig
 from .handler import HandlerSpec, resolve_handler
-from .stats import Stats, aggregate
+from .stats import Stats, WorkerReport, aggregate
 from .worker import Worker
 
 __all__ = ["Server"]
@@ -98,6 +98,10 @@ class Server:
     async def collect_stats(self) -> list[Stats]:
         """Per-worker snapshots, in worker order."""
         return [w.stats() for w in self._workers]
+
+    async def collect_reports(self) -> list[WorkerReport]:
+        """Per-worker stats and connection lifetimes, in worker order."""
+        return [w.report() for w in self._workers]
 
     async def _start_worker(self, index: int, tcp: int | None, udp: int | None) -> None:
         worker = Worker(

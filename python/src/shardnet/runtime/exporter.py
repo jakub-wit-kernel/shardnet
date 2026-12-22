@@ -2,12 +2,15 @@
 """Runtime stats as Prometheus metrics, one series per worker.
 
 The figures already live in each worker's
-:class:`~shardnet.runtime.stats.Stats`, possibly in another process, so
+:class:`~shardnet.runtime.stats.WorkerReport`, possibly in another
+process, so
 :class:`RuntimeExporter` does not mirror them into metric objects on
 every change. It keeps the latest per-worker snapshots and turns them
 into metric families when the registry is scraped; :meth:`refresh`
 fetches fresh snapshots first and is meant as the metrics endpoint's
-refresh hook.
+refresh hook. Connection lifetimes are exported as a histogram,
+``connection_duration_seconds``, built from the workers' log-linear
+histograms.
 """
 
 from __future__ import annotations
@@ -15,10 +18,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import NamedTuple
 
-from .metrics import MetricFamily, Registry, Sample
-from .stats import Stats
+from .metrics import Histogram, MetricFamily, Registry, Sample
+from .stats import WorkerReport
 
-__all__ = ["STATS_METRICS", "RuntimeExporter", "StatsMetric"]
+__all__ = ["DURATION_BUCKETS", "STATS_METRICS", "RuntimeExporter", "StatsMetric"]
+
+DURATION_BUCKETS = (0.001, 0.01, 0.1, 1.0, 10.0, 60.0, 300.0, 1800.0, 3600.0)
+"""Connection lifetimes, from a millisecond to an hour."""
 
 
 class StatsMetric(NamedTuple):
@@ -56,25 +62,25 @@ STATS_METRICS = (
 )  # fmt: skip
 """How each :class:`Stats` field is exported, in ``sn_stats`` order."""
 
-StatsSource = Callable[[], Awaitable[Sequence[Stats]]]
+ReportSource = Callable[[], Awaitable[Sequence[WorkerReport]]]
 
 
 class RuntimeExporter:
     """Collector for per-worker runtime stats; register with a Registry."""
 
     def __init__(
-        self, source: StatsSource | None = None, *, namespace: str = "shardnet"
+        self, source: ReportSource | None = None, *, namespace: str = "shardnet"
     ) -> None:
         self._source = source
         self._prefix = f"{namespace}_" if namespace else ""
-        self._per_worker: list[Stats] = []
+        self._reports: list[WorkerReport] = []
 
     def install(self, registry: Registry) -> None:
         registry.add_collector(self.collect)
 
-    def update(self, per_worker: Sequence[Stats]) -> None:
-        """Replace the snapshots exported at the next scrape."""
-        self._per_worker = list(per_worker)
+    def update(self, reports: Sequence[WorkerReport]) -> None:
+        """Replace the per-worker reports exported at the next scrape."""
+        self._reports = list(reports)
 
     async def refresh(self) -> None:
         """Fetch fresh snapshots from the source, if there is one."""
@@ -86,8 +92,18 @@ class RuntimeExporter:
         for metric in STATS_METRICS:
             name = self._prefix + metric.name
             samples = [
-                Sample(name, (("worker", str(i)),), getattr(stats, metric.field))
-                for i, stats in enumerate(self._per_worker)
+                Sample(name, (("worker", str(i)),), getattr(r.stats, metric.field))
+                for i, r in enumerate(self._reports)
             ]
             families.append(MetricFamily(name, metric.kind, metric.help, samples))
+        durations = Histogram(
+            self._prefix + "connection_duration_seconds",
+            "Time from accept to close of closed TCP connections.",
+            ["worker"],
+            buckets=DURATION_BUCKETS,
+            unit=1e-6,
+        )
+        for i, report in enumerate(self._reports):
+            durations.labels(i).merge(report.lifetimes)
+        families.append(durations.collect())
         return families
