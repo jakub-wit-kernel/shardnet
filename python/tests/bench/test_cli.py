@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from shardnet.bench.cli import main
 from shardnet.common.netutil import free_port
 
+from .conftest import ECHO_SERVER
 from .test_compare import run
 
 SHORT = ["--duration", "0.15", "--warmup", "0.02", "--conns", "2"]
@@ -178,3 +180,77 @@ def test_compare_without_common_runs(
     )
     assert main(["compare", str(a), str(b)]) == 2
     assert "no runs in common" in capsys.readouterr().err
+
+
+def _scenario_file(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "scenario.toml"
+    command = json.dumps([sys.executable, str(ECHO_SERVER)])
+    path.write_text(f'name = "cli"\n[target]\ncommand = {command}\n{body}')
+    return path
+
+
+def test_matrix_writes_reports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _scenario_file(
+        tmp_path, '[defaults]\nconns = 1\n[matrix]\nproto = ["tcp", "udp"]\n'
+    )
+    md, js = tmp_path / "out" / "report.md", tmp_path / "report.json"
+    args = ["matrix", str(path), "--output", str(md), "--json", str(js)]
+    assert main([*args, "--set", "duration=100ms", "--set", "warmup=0"]) == 0
+    out = capsys.readouterr().out
+    assert "== proto=tcp" in out
+    assert out.count("RESULT ") == 2
+    assert "| proto=udp | udp |" in md.read_text()
+    assert len(json.loads(js.read_text())["runs"]) == 2
+
+
+def test_matrix_dry_run_lists_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _scenario_file(tmp_path, '[[runs]]\nname = "x"\nport = "{tcp}"\n[[runs]]\n')
+    assert main(["matrix", str(path), "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("x: tcp conns=32")
+    assert "port={tcp}" in lines[0]
+    assert "port=auto" in lines[1]
+
+
+def test_matrix_quiet_prints_nothing_and_fails_on_unclean_exit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "s.toml"
+    command = json.dumps([sys.executable, str(ECHO_SERVER), "--exit-code", "5"])
+    path.write_text(f"[target]\ncommand = {command}\n[defaults]\nconns = 1\n")
+    args = ["matrix", str(path), "--quiet", "--set", "duration=50ms"]
+    assert main([*args, "--set", "warmup=0"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "status 5, expected 0" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("body", "extra", "message"),
+    [
+        ("[[runs]]\nconns = 0\n", [], "runs.run1.conns"),
+        ("", ["--set", "nope"], "KEY=VALUE"),
+        ("", ["--set", "depth=999"], "depth"),
+    ],
+)
+def test_matrix_config_errors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    extra: list[str],
+    message: str,
+) -> None:
+    path = _scenario_file(tmp_path, body)
+    assert main(["matrix", str(path), "--dry-run", *extra]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_matrix_missing_file(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    assert main(["matrix", str(tmp_path / "none.toml")]) == 2
+    assert "not found" in capsys.readouterr().err

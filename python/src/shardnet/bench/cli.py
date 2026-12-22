@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """``shardnet bench``: run a load test, a scenario matrix, or compare runs.
 
+``matrix`` runs a TOML scenario (see ``docs/bench.md``) and exits 1 if a
+row failed, had errors, or the target did not shut down cleanly.
 ``compare`` exits 1 when a threshold is exceeded, so it can gate CI.
 
 ``run`` takes ``snbench``'s options (``--conns``, ``--depth``, ``--size``,
@@ -28,9 +30,11 @@ from .compare import (
     parse_threshold,
     render_comparison,
 )
+from .matrix import run_matrix
 from .multiproc import WorkerError, run_processes
 from .render import FORMATS, render, render_text
 from .result import RunResult, load_runs
+from .scenario import load_scenario, with_overrides
 from .workload import HTTP_METHODS, PROTOCOLS, Workload
 
 __all__ = ["main"]
@@ -195,6 +199,49 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return EXIT_FAILED if cmp.regressed else EXIT_OK
 
 
+def _overrides(items: Sequence[str]) -> dict[str, str]:
+    out = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ConfigError(item, "expected KEY=VALUE, e.g. duration=1s")
+        out[key.strip()] = value.strip()
+    return out
+
+
+def cmd_matrix(args: argparse.Namespace) -> int:
+    scenario = load_scenario(args.scenario)
+    if args.set:
+        scenario = with_overrides(scenario, _overrides(args.set))
+    if args.dry_run:
+        for run in scenario.runs:
+            ref = run.port_ref()
+            w = run.workload()
+            port = f"{{{ref}}}" if ref else ("auto" if scenario.target else w.port)
+            print(f"{run.name}: {w.label()} port={port} duration={w.duration:g}s")
+        return EXIT_OK
+
+    def progress(result: RunResult) -> None:
+        if not args.quiet:
+            print(f"== {result.name}")
+            print(render_text(result, chart=args.chart, ascii_only=args.ascii))
+            sys.stdout.flush()
+
+    report = run_matrix(scenario, on_result=progress)
+    markdown = report.to_markdown(series=not args.no_series)
+    if args.output is not None:
+        _write(args.output, markdown)
+    elif not args.quiet:
+        _write(None, markdown)
+    if args.json is not None:
+        _write(args.json, report.to_json())
+    for name, reason in report.failures.items():
+        print(f"shardnet bench: {name}: {reason}", file=sys.stderr)
+    if report.target_error:
+        print(f"shardnet bench: {report.target_error}", file=sys.stderr)
+    return EXIT_OK if report.ok else EXIT_FAILED
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shardnet bench",
@@ -211,6 +258,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_run_options(run)
     run.set_defaults(handler=cmd_run)
+
+    mx = sub.add_parser(
+        "matrix",
+        help="run a TOML scenario against a target server",
+        description=(
+            "Start the scenario's target, run every row, stop the target "
+            "with a clean-exit check, and write a report."
+        ),
+    )
+    mx.add_argument("scenario", type=Path, help="scenario TOML file")
+    mx.add_argument("--output", type=Path, help="write the Markdown report here")
+    mx.add_argument("--json", type=Path, help="write the JSON report here")
+    mx.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="override a setting in every run, e.g. duration=1s (repeatable)",
+    )
+    mx.add_argument("--dry-run", action="store_true", help="list the runs and exit")
+    mx.add_argument("--quiet", action="store_true", help="no per-run output")
+    mx.add_argument("--no-series", action="store_true", help="omit per-second tables")
+    mx.add_argument("--chart", action="store_true", help="charts in per-run output")
+    mx.add_argument("--ascii", action="store_true", help="ASCII-only charts")
+    mx.set_defaults(handler=cmd_matrix)
 
     cmp = sub.add_parser(
         "compare",
