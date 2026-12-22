@@ -280,3 +280,38 @@ def test_close_flushes_so_reopen_sees_everything(tmp_path: Path) -> None:
     again = PartitionLog.open(tmp_path, cfg)
     assert again.high_watermark == again.log_end_offset == 1
     again.close()
+
+
+def test_offset_for_timestamp(tmp_path: Path) -> None:
+    plog = PartitionLog.open(tmp_path, SMALL)
+    for i in range(30):
+        recs = [(None, b"x" * 20, [], i * 100), (None, b"y" * 20, [], i * 100 + 50)]
+        plog.append(build_batch(recs))
+    assert len(plog.segments) > 1
+    assert plog.offset_for_timestamp(0) == 0
+    assert plog.offset_for_timestamp(50) == 1
+    assert plog.offset_for_timestamp(51) == 2
+    assert plog.offset_for_timestamp(1720) == 35
+    assert plog.offset_for_timestamp(2950) == 59
+    assert plog.offset_for_timestamp(10**9) == plog.high_watermark == 60
+    plog.close()
+
+
+def test_offset_for_timestamp_ignores_unexposed_records(tmp_path: Path) -> None:
+    plog = PartitionLog.open(tmp_path, SMALL.with_overrides({"fsync": "always"}))
+    plog.append(make_batch(b"a", ts=500))
+    assert plog.offset_for_timestamp(100) == 0 == plog.high_watermark
+    plog.flush()
+    assert plog.offset_for_timestamp(100) == 0
+    plog.append(make_batch(b"b", ts=900))
+    assert plog.offset_for_timestamp(800) == 1
+    plog.close()
+
+
+def test_validate_then_append(tmp_path: Path) -> None:
+    plog = PartitionLog.open(tmp_path, SMALL)
+    batch = make_batch(b"a", b"b")
+    header = plog.validate(batch)
+    assert header.record_count == 2
+    assert plog.append(batch, header).last_offset == 1
+    plog.close()

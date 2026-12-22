@@ -42,7 +42,7 @@ from shardnet.common.log import get_logger
 from .clock import Clock, wall_ms
 from .config import FsyncPolicy, TopicConfig
 from .errors import ErrorCode, MQError
-from .records import read_header, verify_crc, with_base_offset
+from .records import BatchHeader, read_header, verify_crc, with_base_offset
 from .segment import Segment
 
 __all__ = ["AppendResult", "PartitionLog"]
@@ -131,8 +131,8 @@ class PartitionLog:
         """Bytes stored across all segments."""
         return sum(seg.size for seg in self.segments)
 
-    def append(self, batch: bytes) -> AppendResult:
-        """Validate one batch, assign its offsets and write it."""
+    def validate(self, batch: bytes) -> BatchHeader:
+        """Check that ``batch`` is one intact batch this log accepts."""
         header = read_header(batch)
         if header.size != len(batch):
             raise MQError(ErrorCode.CORRUPT_MESSAGE, "batch length does not match")
@@ -143,6 +143,16 @@ class PartitionLog:
                 f"max_batch_bytes={self.config.max_batch_bytes}",
             )
         verify_crc(batch, header)
+        return header
+
+    def append(self, batch: bytes, header: BatchHeader | None = None) -> AppendResult:
+        """Assign offsets to one batch and write it.
+
+        ``header`` is the result of :meth:`validate` when the caller has
+        already validated the batch; otherwise it is validated here.
+        """
+        if header is None:
+            header = self.validate(batch)
         if self._should_roll(header.size):
             self.roll()
         base = self.log_end_offset
@@ -241,6 +251,17 @@ class PartitionLog:
             if data:
                 return data
         return b""
+
+    def offset_for_timestamp(self, timestamp: int) -> int:
+        """First visible offset whose record timestamp is >= ``timestamp``.
+
+        Returns the high watermark when no stored record is that new.
+        """
+        for seg in self.segments:
+            found = seg.offset_for_timestamp(timestamp, self.high_watermark)
+            if found is not None:
+                return found
+        return self.high_watermark
 
     @property
     def dirty(self) -> bool:

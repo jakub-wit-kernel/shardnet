@@ -25,7 +25,7 @@ from shardnet.common.log import get_logger
 
 from .errors import MQError
 from .index import IndexCorruptError, OffsetIndex
-from .records import BATCH_HEADER_SIZE, BatchHeader, read_header
+from .records import BATCH_HEADER_SIZE, BatchHeader, decode_batch, read_header
 
 __all__ = ["Segment", "segment_name"]
 
@@ -213,6 +213,27 @@ class Segment:
                 break
             end += header.size
         return os.pread(self._fd, end - start, start) if end > start else b""
+
+    def offset_for_timestamp(self, timestamp: int, max_offset: int) -> int | None:
+        """First offset below ``max_offset`` with a timestamp >= ``timestamp``.
+
+        Batch headers carry their newest timestamp, so only the first
+        batch that qualifies has to be decoded.
+        """
+        if self.max_timestamp < timestamp:
+            return None
+        pos = 0
+        while pos < self.size:
+            header = self._header_at(pos)
+            if header.base_offset >= max_offset:
+                return None
+            if header.max_timestamp >= timestamp:
+                data = os.pread(self._fd, header.size, pos)
+                for record in decode_batch(data):
+                    if record.timestamp >= timestamp and record.offset < max_offset:
+                        return record.offset
+            pos += header.size
+        return None
 
     def flush(self) -> None:
         """fsync the log and index if anything was written since the last flush."""
