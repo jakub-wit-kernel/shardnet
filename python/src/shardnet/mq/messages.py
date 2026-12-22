@@ -38,17 +38,33 @@ __all__ = [
     "CreateTopicsResponse",
     "DeleteTopicsRequest",
     "DeleteTopicsResponse",
+    "DescribeGroupsRequest",
+    "DescribeGroupsResponse",
     "ErrorBody",
     "FetchRequest",
     "FetchResponse",
+    "HeartbeatRequest",
+    "HeartbeatResponse",
+    "JoinGroupRequest",
+    "JoinGroupResponse",
+    "LeaveGroupRequest",
+    "LeaveGroupResponse",
+    "ListGroupsRequest",
+    "ListGroupsResponse",
     "ListOffsetsRequest",
     "ListOffsetsResponse",
     "ListTopicsRequest",
     "ListTopicsResponse",
     "MetadataRequest",
     "MetadataResponse",
+    "OffsetCommitRequest",
+    "OffsetCommitResponse",
+    "OffsetFetchRequest",
+    "OffsetFetchResponse",
     "ProduceRequest",
     "ProduceResponse",
+    "SyncGroupRequest",
+    "SyncGroupResponse",
     "decode_request",
     "decode_response",
     "encode_request",
@@ -66,6 +82,14 @@ class ApiKey(IntEnum):
     PRODUCE = 5
     FETCH = 6
     LIST_OFFSETS = 7
+    JOIN_GROUP = 8
+    SYNC_GROUP = 9
+    HEARTBEAT = 10
+    LEAVE_GROUP = 11
+    OFFSET_COMMIT = 12
+    OFFSET_FETCH = 13
+    DESCRIBE_GROUPS = 14
+    LIST_GROUPS = 15
 
 
 @dataclass
@@ -342,6 +366,243 @@ class ListOffsetsResponse(Struct):
     topics: Sequence[ListOffsetsTopicResult] = field(ListOffsetsTopicResult, array=True)
 
 
+# -- JOIN_GROUP / SYNC_GROUP / HEARTBEAT / LEAVE_GROUP -----------------------
+
+
+@dataclass
+class GroupProtocol(Struct):
+    """An assignment strategy the member supports, with its subscription."""
+
+    name: str = field(STRING)
+    metadata: bytes = field(BYTES)
+
+
+@dataclass
+class JoinGroupRequest(Struct):
+    """``member_id`` is empty on the first join; the coordinator assigns one.
+
+    Version 0 has no separate rebalance timeout and uses the session
+    timeout for both, which is too short for members that need time to
+    finish their work before rejoining; version 1 adds it.
+    """
+
+    group_id: str = field(STRING)
+    session_timeout_ms: int = field(INT32)
+    member_id: str = field(STRING)
+    client_id: str = field(STRING)
+    protocol_type: str = field(STRING)
+    protocols: Sequence[GroupProtocol] = field(GroupProtocol, array=True)
+    rebalance_timeout_ms: int = field(INT32, since=1, default=-1)
+
+
+@dataclass
+class JoinGroupMember(Struct):
+    member_id: str = field(STRING)
+    metadata: bytes = field(BYTES)
+
+
+@dataclass
+class JoinGroupResponse(Struct):
+    """Only the leader receives ``members``; it computes the assignment."""
+
+    error: int = field(INT16)
+    generation: int = field(INT32, default=-1)
+    protocol: str | None = field(NSTRING, default=None)
+    leader_id: str = field(STRING, default="")
+    member_id: str = field(STRING, default="")
+    members: Sequence[JoinGroupMember] = field(JoinGroupMember, array=True, default=[])
+
+
+@dataclass
+class SyncGroupAssignment(Struct):
+    member_id: str = field(STRING)
+    assignment: bytes = field(BYTES)
+
+
+@dataclass
+class SyncGroupRequest(Struct):
+    """The leader sends every member's assignment; followers send none."""
+
+    group_id: str = field(STRING)
+    generation: int = field(INT32)
+    member_id: str = field(STRING)
+    assignments: Sequence[SyncGroupAssignment] = field(
+        SyncGroupAssignment, array=True, default=[]
+    )
+
+
+@dataclass
+class SyncGroupResponse(Struct):
+    error: int = field(INT16)
+    assignment: bytes = field(BYTES, default=b"")
+
+
+@dataclass
+class HeartbeatRequest(Struct):
+    group_id: str = field(STRING)
+    generation: int = field(INT32)
+    member_id: str = field(STRING)
+
+
+@dataclass
+class HeartbeatResponse(Struct):
+    error: int = field(INT16)
+
+
+@dataclass
+class LeaveGroupRequest(Struct):
+    group_id: str = field(STRING)
+    member_id: str = field(STRING)
+
+
+@dataclass
+class LeaveGroupResponse(Struct):
+    error: int = field(INT16)
+
+
+# -- OFFSET_COMMIT / OFFSET_FETCH ---------------------------------------------
+
+
+@dataclass
+class OffsetCommitPartition(Struct):
+    partition: int = field(INT32)
+    offset: int = field(INT64)
+    metadata: str | None = field(NSTRING, default=None)
+
+
+@dataclass
+class OffsetCommitTopic(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[OffsetCommitPartition] = field(
+        OffsetCommitPartition, array=True
+    )
+
+
+@dataclass
+class OffsetCommitRequest(Struct):
+    """Group members commit with their generation; a stale generation is
+    fenced. Generation -1 with an empty member id commits for a group
+    that has no active members (manual assignment)."""
+
+    group_id: str = field(STRING)
+    generation: int = field(INT32)
+    member_id: str = field(STRING)
+    topics: Sequence[OffsetCommitTopic] = field(OffsetCommitTopic, array=True)
+
+
+@dataclass
+class PartitionError(Struct):
+    partition: int = field(INT32)
+    error: int = field(INT16)
+
+
+@dataclass
+class OffsetCommitTopicResult(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[PartitionError] = field(PartitionError, array=True)
+
+
+@dataclass
+class OffsetCommitResponse(Struct):
+    topics: Sequence[OffsetCommitTopicResult] = field(
+        OffsetCommitTopicResult, array=True
+    )
+
+
+@dataclass
+class OffsetFetchTopic(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[int] = field(INT32, array=True)
+
+
+@dataclass
+class OffsetFetchRequest(Struct):
+    """``topics=None`` returns every committed offset of the group."""
+
+    group_id: str = field(STRING)
+    topics: Sequence[OffsetFetchTopic] | None = field(
+        OffsetFetchTopic, array=True, nullable=True
+    )
+
+
+@dataclass
+class OffsetFetchPartition(Struct):
+    """``offset`` is -1 when nothing was committed."""
+
+    partition: int = field(INT32)
+    offset: int = field(INT64)
+    metadata: str | None = field(NSTRING, default=None)
+    error: int = field(INT16, default=0)
+
+
+@dataclass
+class OffsetFetchTopicResult(Struct):
+    name: str = field(STRING)
+    partitions: Sequence[OffsetFetchPartition] = field(OffsetFetchPartition, array=True)
+
+
+@dataclass
+class OffsetFetchResponse(Struct):
+    error: int = field(INT16)
+    topics: Sequence[OffsetFetchTopicResult] = field(
+        OffsetFetchTopicResult, array=True, default=[]
+    )
+
+
+# -- DESCRIBE_GROUPS / LIST_GROUPS --------------------------------------------
+
+
+@dataclass
+class DescribeGroupsRequest(Struct):
+    groups: Sequence[str] = field(STRING, array=True)
+
+
+@dataclass
+class GroupMemberDescription(Struct):
+    member_id: str = field(STRING)
+    client_id: str = field(STRING)
+    client_host: str = field(STRING)
+    metadata: bytes = field(BYTES)
+    assignment: bytes = field(BYTES)
+
+
+@dataclass
+class GroupDescription(Struct):
+    error: int = field(INT16)
+    group_id: str = field(STRING)
+    state: str = field(STRING, default="")
+    generation: int = field(INT32, default=-1)
+    protocol_type: str = field(STRING, default="")
+    protocol: str = field(STRING, default="")
+    leader_id: str = field(STRING, default="")
+    members: Sequence[GroupMemberDescription] = field(
+        GroupMemberDescription, array=True, default=[]
+    )
+
+
+@dataclass
+class DescribeGroupsResponse(Struct):
+    groups: Sequence[GroupDescription] = field(GroupDescription, array=True)
+
+
+@dataclass
+class ListGroupsRequest(Struct):
+    pass
+
+
+@dataclass
+class GroupListing(Struct):
+    group_id: str = field(STRING)
+    state: str = field(STRING)
+    protocol_type: str = field(STRING)
+
+
+@dataclass
+class ListGroupsResponse(Struct):
+    error: int = field(INT16)
+    groups: Sequence[GroupListing] = field(GroupListing, array=True)
+
+
 # -- registry and frame helpers --------------------------------------------
 
 
@@ -365,6 +626,14 @@ APIS: dict[ApiKey, ApiSpec] = {
         ApiSpec(ApiKey.PRODUCE, ProduceRequest, ProduceResponse),
         ApiSpec(ApiKey.FETCH, FetchRequest, FetchResponse, max_version=1),
         ApiSpec(ApiKey.LIST_OFFSETS, ListOffsetsRequest, ListOffsetsResponse),
+        ApiSpec(ApiKey.JOIN_GROUP, JoinGroupRequest, JoinGroupResponse, max_version=1),
+        ApiSpec(ApiKey.SYNC_GROUP, SyncGroupRequest, SyncGroupResponse),
+        ApiSpec(ApiKey.HEARTBEAT, HeartbeatRequest, HeartbeatResponse),
+        ApiSpec(ApiKey.LEAVE_GROUP, LeaveGroupRequest, LeaveGroupResponse),
+        ApiSpec(ApiKey.OFFSET_COMMIT, OffsetCommitRequest, OffsetCommitResponse),
+        ApiSpec(ApiKey.OFFSET_FETCH, OffsetFetchRequest, OffsetFetchResponse),
+        ApiSpec(ApiKey.DESCRIBE_GROUPS, DescribeGroupsRequest, DescribeGroupsResponse),
+        ApiSpec(ApiKey.LIST_GROUPS, ListGroupsRequest, ListGroupsResponse),
     )
 }
 

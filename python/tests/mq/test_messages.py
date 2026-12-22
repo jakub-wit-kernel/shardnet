@@ -73,6 +73,79 @@ SAMPLES: list[tuple[m.ApiKey, Struct, Struct]] = [
             [m.ListOffsetsTopicResult("t", [m.ListOffsetsPartitionResult(0, 0, 7)])]
         ),
     ),
+    (
+        m.ApiKey.JOIN_GROUP,
+        m.JoinGroupRequest(
+            "g",
+            10_000,
+            "",
+            "client",
+            "consumer",
+            [m.GroupProtocol("range", b"sub")],
+            30_000,
+        ),
+        m.JoinGroupResponse(
+            0, 3, "range", "m-1", "m-2", [m.JoinGroupMember("m-1", b"sub")]
+        ),
+    ),
+    (
+        m.ApiKey.SYNC_GROUP,
+        m.SyncGroupRequest("g", 3, "m-1", [m.SyncGroupAssignment("m-1", b"a")]),
+        m.SyncGroupResponse(0, b"a"),
+    ),
+    (
+        m.ApiKey.HEARTBEAT,
+        m.HeartbeatRequest("g", 3, "m-1"),
+        m.HeartbeatResponse(23),
+    ),
+    (
+        m.ApiKey.LEAVE_GROUP,
+        m.LeaveGroupRequest("g", "m-1"),
+        m.LeaveGroupResponse(0),
+    ),
+    (
+        m.ApiKey.OFFSET_COMMIT,
+        m.OffsetCommitRequest(
+            "g",
+            3,
+            "m-1",
+            [m.OffsetCommitTopic("t", [m.OffsetCommitPartition(0, 99, "meta")])],
+        ),
+        m.OffsetCommitResponse(
+            [m.OffsetCommitTopicResult("t", [m.PartitionError(0, 22)])]
+        ),
+    ),
+    (
+        m.ApiKey.OFFSET_FETCH,
+        m.OffsetFetchRequest("g", [m.OffsetFetchTopic("t", [0, 1])]),
+        m.OffsetFetchResponse(
+            0,
+            [m.OffsetFetchTopicResult("t", [m.OffsetFetchPartition(0, 99, "meta")])],
+        ),
+    ),
+    (
+        m.ApiKey.DESCRIBE_GROUPS,
+        m.DescribeGroupsRequest(["g"]),
+        m.DescribeGroupsResponse(
+            [
+                m.GroupDescription(
+                    0,
+                    "g",
+                    "Stable",
+                    3,
+                    "consumer",
+                    "range",
+                    "m-1",
+                    [m.GroupMemberDescription("m-1", "c", "127.0.0.1", b"s", b"a")],
+                )
+            ]
+        ),
+    ),
+    (
+        m.ApiKey.LIST_GROUPS,
+        m.ListGroupsRequest(),
+        m.ListGroupsResponse(0, [m.GroupListing("g", "Stable", "consumer")]),
+    ),
 ]
 
 
@@ -161,3 +234,21 @@ def test_fetch_v0_omits_log_start_offset() -> None:
     assert part.log_start_offset == -1
     assert part.records == b"x"
     assert len(body.to_bytes(0)) == len(body.to_bytes(1)) - 8
+
+
+def test_join_group_v0_has_no_rebalance_timeout() -> None:
+    body = m.JoinGroupRequest("g", 5000, "", "c", "consumer", [], 60_000)
+    frame = m.encode_request(m.ApiKey.JOIN_GROUP, 0, 1, body)
+    _, v0 = m.decode_request(frame)
+    assert isinstance(v0, m.JoinGroupRequest)
+    assert v0.rebalance_timeout_ms == -1
+    assert v0.session_timeout_ms == 5000
+
+
+def test_offset_fetch_for_all_topics() -> None:
+    frame = m.encode_request(
+        m.ApiKey.OFFSET_FETCH, 0, 1, m.OffsetFetchRequest("g", None)
+    )
+    _, body = m.decode_request(frame)
+    assert isinstance(body, m.OffsetFetchRequest)
+    assert body.topics is None
