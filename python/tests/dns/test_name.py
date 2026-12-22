@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from shardnet.dns.errors import TextError
-from shardnet.dns.name import ROOT, Name
+from shardnet.dns.name import ROOT, Name, reverse_name
 
 
 def test_parse_absolute_and_relative() -> None:
@@ -146,3 +146,13 @@ def test_ancestors_walk_up_to_stop() -> None:
     assert [n.to_text() for n in walk] == ["a.b.example.", "b.example.", "example."]
     with pytest.raises(ValueError, match="not under"):
         list(Name.from_text("x.org.").ancestors(Name.from_text("example.")))
+
+
+def test_reverse_names() -> None:
+    assert reverse_name("192.0.2.1").to_text() == "1.2.0.192.in-addr.arpa."
+    v6 = reverse_name("2001:db8::1").to_text()
+    assert v6.startswith("1.0.0.0.")
+    assert v6.endswith(".8.b.d.0.1.0.0.2.ip6.arpa.")
+    assert len(reverse_name("::1")) == 34
+    with pytest.raises(TextError, match="not an IP"):
+        reverse_name("example.com")

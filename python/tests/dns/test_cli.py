@@ -68,6 +68,17 @@ def test_parse_query_words() -> None:
     assert not defaults.edns
 
 
+def test_reverse_query_words() -> None:
+    args = parse_query_words(["@127.0.0.1", "+short"], reverse="192.0.2.1")
+    assert args.name == Name.from_text("1.2.0.192.in-addr.arpa.")
+    assert args.rrtype == RRType.PTR
+    assert args.short
+    with pytest.raises(ValueError, match="replaces NAME"):
+        parse_query_words(["a.example", "@127.0.0.1"], reverse="192.0.2.1")
+    with pytest.raises(ValueError, match="not an IP"):
+        parse_query_words(["@127.0.0.1"], reverse="nope")
+
+
 @pytest.mark.parametrize(
     ("words", "match"),
     [
@@ -316,3 +327,21 @@ async def test_serve_rejects_a_bad_payload_size(zone_file: Path) -> None:
     )
     assert code == 2
     assert "udp_payload" in err
+
+
+async def test_reverse_query_against_a_ptr_zone(tmp_path: Path) -> None:
+    path = tmp_path / "rev.zone"
+    path.write_text(
+        "$ORIGIN 2.0.192.in-addr.arpa.\n$TTL 60\n"
+        "@ SOA ns.example.com. h.example.com. 1 2 3 4 5\n"
+        "@ NS ns.example.com.\n1 PTR www.example.com.\n"
+    )
+    server = await ServeProcess.start("--zone", str(path))
+    try:
+        code, out, _ = await run_cli(
+            "query", "-x", "192.0.2.1", f"@127.0.0.1:{server.port}", "+short"
+        )
+    finally:
+        assert await server.stop() == 0
+    assert code == 0
+    assert out.strip() == "www.example.com."

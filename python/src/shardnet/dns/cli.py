@@ -35,10 +35,10 @@ from shardnet.common.log import configure_logging
 from shardnet.common.netutil import parse_address
 
 from .client import StubResolver
-from .constants import type_from_text
+from .constants import RRType, type_from_text
 from .dig import format_message, format_short
 from .errors import DnsError, TextError, ZoneError
-from .name import Name
+from .name import Name, reverse_name
 from .service import DnsConfig, DnsService, ZoneSource
 from .transport import QueryError, Server
 from .zone import load_zone
@@ -71,8 +71,12 @@ def _server(text: str) -> Server:
     return Server(address.host, address.port)
 
 
-def parse_query_words(words: Sequence[str]) -> QueryArgs:
-    """Interpret dig-style words: NAME [TYPE] @SERVER[:PORT] [+option]."""
+def parse_query_words(words: Sequence[str], reverse: str | None = None) -> QueryArgs:
+    """Interpret dig-style words: NAME [TYPE] @SERVER[:PORT] [+option].
+
+    With ``reverse`` (dig's ``-x``) the question is the PTR record of
+    that address and the words give only the server and options.
+    """
     positional: list[str] = []
     server: Server | None = None
     options = {"tcp": False, "short": False, "edns": True}
@@ -88,15 +92,19 @@ def parse_query_words(words: Sequence[str]) -> QueryArgs:
             options[key] = not negate
         else:
             positional.append(word)
-    if not positional or len(positional) > 2:
-        raise ValueError("expected NAME and an optional TYPE")
     if server is None:
         raise ValueError("a server is required: @ADDRESS[:PORT]")
     try:
+        if reverse is not None:
+            if positional:
+                raise ValueError("-x replaces NAME and TYPE")
+            return QueryArgs(reverse_name(reverse), RRType.PTR, server, **options)
+        if not positional or len(positional) > 2:
+            raise ValueError("expected NAME and an optional TYPE")
         name = Name.from_text(positional[0])
     except TextError as e:
         raise ValueError(str(e)) from None
-    rrtype = type_from_text(positional[1]) if len(positional) == 2 else 1
+    rrtype = type_from_text(positional[1]) if len(positional) == 2 else RRType.A
     return QueryArgs(name, rrtype, server, **options)
 
 
@@ -132,9 +140,11 @@ def _add_query_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     p = sub.add_parser(
         "query",
         help="send one query and print the answer like dig",
-        description="NAME [TYPE] @SERVER[:PORT] [+tcp] [+short] [+noedns]",
+        description="NAME [TYPE] @SERVER[:PORT] [+tcp] [+short] [+noedns], "
+        "or -x ADDRESS @SERVER for a reverse lookup",
     )
-    p.add_argument("words", nargs="+", metavar="ARG", help="dig-style arguments")
+    p.add_argument("words", nargs="*", metavar="ARG", help="dig-style arguments")
+    p.add_argument("-x", dest="reverse", metavar="ADDRESS", help="reverse lookup")
     p.add_argument("--timeout", type=float, default=2.0, help="seconds per try")
     p.add_argument("--tries", type=int, default=2, help="tries before giving up")
 
@@ -290,7 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _run_query(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     try:
-        args = parse_query_words(ns.words)
+        args = parse_query_words(ns.words, ns.reverse)
     except ValueError as e:
         parser.error(str(e))
     if ns.tries < 1 or ns.timeout <= 0:

@@ -14,11 +14,12 @@ checked once, in the constructor, so every Name in the program is valid.
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Iterable, Iterator
 
 from .errors import TextError
 
-__all__ = ["MAX_LABEL_LENGTH", "MAX_NAME_LENGTH", "ROOT", "Name"]
+__all__ = ["MAX_LABEL_LENGTH", "MAX_NAME_LENGTH", "ROOT", "Name", "reverse_name"]
 
 MAX_LABEL_LENGTH = 63
 MAX_NAME_LENGTH = 255
@@ -221,3 +222,12 @@ class Name:
 
 
 ROOT = Name()
+
+
+def reverse_name(address: str) -> Name:
+    """The PTR owner for an IP address (``in-addr.arpa`` or ``ip6.arpa``)."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        raise TextError(f"not an IP address: {address!r}") from None
+    return Name.from_text(ip.reverse_pointer + ".")
