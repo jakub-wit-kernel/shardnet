@@ -6,6 +6,13 @@ objects whose bodies stream from the socket. Each request runs on a
 :class:`ClientConnection`, an asyncio ``Protocol`` that feeds the same
 sans-IO parser the server uses, in its response mode.
 
+Connections are pooled per origin: at most ``max_per_origin`` are open
+at once (further requests wait for a free one), finished keep-alive
+connections are parked for reuse, and parked ones expire after
+``idle_timeout``. A request on a reused connection that the server
+closed before answering is retried once on a fresh connection when it
+is idempotent and its body can be sent again.
+
 Only ``http://`` URLs are supported: the package is a building block
 for services talking to each other and to a gateway inside one trust
 domain.
@@ -20,9 +27,11 @@ Typical use::
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+import time
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
 from urllib.parse import urlencode, urlsplit
@@ -81,6 +90,11 @@ class ClientConfig:
     """Seconds to wait for the response head, and for each body read."""
     body_buffer: int = 256 * 1024
     user_agent: str | None = "shardnet-http"
+    max_per_origin: int = 10
+    """Concurrent connections per origin; more requests wait their turn."""
+    max_idle_per_origin: int = 10
+    idle_timeout: float = 30.0
+    """Seconds a parked keep-alive connection may be reused."""
 
 
 def split_url(url: str) -> tuple[Origin, str]:
@@ -113,6 +127,7 @@ class ClientConnection(asyncio.Protocol):
         self._body: ByteStream | None = None
         self._fresh = True
         self.requests = 0
+        self.idle_since = 0.0
         self.closed = asyncio.get_running_loop().create_future()
 
     @classmethod
@@ -299,6 +314,7 @@ class ClientResponse:
         *,
         connection: ClientConnection,
         config: ClientConfig,
+        release: Callable[[ClientConnection], None],
     ) -> None:
         self.method = method
         self.url = url
@@ -310,6 +326,7 @@ class ClientResponse:
         """Redirect responses that led here, oldest first."""
         self._body = body
         self._connection: ClientConnection | None = connection
+        self._release = release
         self._config = config
         self._content: bytes | None = None
 
@@ -367,10 +384,13 @@ class ClientResponse:
             raise HttpError(self.status, f"{self.method} {self.url} -> {self.status}")
 
     def close(self) -> None:
-        """Finish with the response and its connection."""
+        """Finish with the response. The connection goes back to the pool
+        if the body was read to the end, and is closed otherwise."""
         connection, self._connection = self._connection, None
         if connection is not None:
-            connection.close()
+            if not connection.reusable:
+                connection.close()
+            self._release(connection)
 
     async def __aenter__(self) -> ClientResponse:
         return self
@@ -380,6 +400,54 @@ class ClientResponse:
 
     def __repr__(self) -> str:
         return f"<ClientResponse {self.status} {self.url}>"
+
+
+class _OriginPool:
+    """Connections to one origin: a bound on open ones, and idle ones."""
+
+    def __init__(self, origin: Origin, config: ClientConfig) -> None:
+        self.origin = origin
+        self.config = config
+        self.idle: collections.deque[ClientConnection] = collections.deque()
+        self.slots = asyncio.Semaphore(config.max_per_origin)
+
+    async def acquire(self) -> tuple[ClientConnection, bool]:
+        """A connection and whether it was reused from the idle set."""
+        await self.slots.acquire()
+        try:
+            now = time.monotonic()
+            while self.idle:
+                # Most recently used first: it is the least likely to have
+                # been closed by the server's idle timer.
+                connection = self.idle.pop()
+                if not connection.is_closed and (
+                    now - connection.idle_since < self.config.idle_timeout
+                ):
+                    return connection, True
+                connection.close()
+            return await ClientConnection.open(self.origin, self.config), False
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def release(self, connection: ClientConnection, *, closing: bool = False) -> None:
+        if (
+            not closing
+            and connection.reusable
+            and len(self.idle) < self.config.max_idle_per_origin
+        ):
+            connection.idle_since = time.monotonic()
+            self.idle.append(connection)
+        else:
+            connection.close()
+        self.slots.release()
+
+    def close(self) -> None:
+        while self.idle:
+            self.idle.pop().close()
+
+
+_IDEMPOTENT = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"})
 
 
 class HttpClient:
@@ -397,6 +465,12 @@ class HttpClient:
         if self.config.user_agent:
             self.headers.setdefault("User-Agent", self.config.user_agent)
         self._closed = False
+        self._pools: dict[Origin, _OriginPool] = {}
+
+    def idle_connections(self, url: str) -> int:
+        """Parked connections to the origin of ``url`` (for monitoring)."""
+        pool = self._pools.get(split_url(url)[0])
+        return 0 if pool is None else len(pool.idle)
 
     async def request(
         self,
@@ -424,15 +498,40 @@ class HttpClient:
         fields.setdefault("Host", origin.authority)
         for name, value in self.headers.items():
             fields.setdefault(name, value)
-        connection = await ClientConnection.open(origin, self.config)
-        try:
-            head, stream = await connection.request(method, target, fields, body)
-        except BaseException:
-            connection.close()
-            raise
-        return ClientResponse(
-            method, url, head, stream, connection=connection, config=self.config
-        )
+        pool = self._pools.get(origin)
+        if pool is None:
+            pool = self._pools[origin] = _OriginPool(origin, self.config)
+        replayable = body is None or isinstance(body, bytes | str)
+        while True:
+            connection, reused = await pool.acquire()
+            try:
+                head, stream = await connection.request(method, target, fields, body)
+            except ConnectionError:
+                pool.release(connection, closing=True)
+                # A parked connection the server closed just as we used it:
+                # nothing was processed, so a safe request can go again.
+                if reused and replayable and method in _IDEMPOTENT:
+                    log.debug("retrying %s %s on a fresh connection", method, url)
+                    continue
+                raise
+            except BaseException:
+                pool.release(connection, closing=True)
+                raise
+            return ClientResponse(
+                method,
+                url,
+                head,
+                stream,
+                connection=connection,
+                config=self.config,
+                release=self._releaser(pool),
+            )
+
+    def _releaser(self, pool: _OriginPool) -> Callable[[ClientConnection], None]:
+        def release(connection: ClientConnection) -> None:
+            pool.release(connection, closing=self._closed)
+
+        return release
 
     async def get(self, url: str, **kwargs: Any) -> ClientResponse:
         return await self.request("GET", url, **kwargs)
@@ -450,7 +549,12 @@ class HttpClient:
         return await self.request("DELETE", url, **kwargs)
 
     async def close(self) -> None:
+        """Close idle connections; responses still being read close
+        their connections when done."""
         self._closed = True
+        for pool in self._pools.values():
+            pool.close()
+        self._pools.clear()
 
     async def __aenter__(self) -> HttpClient:
         return self
