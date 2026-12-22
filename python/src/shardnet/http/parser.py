@@ -24,7 +24,14 @@ import enum
 import re
 from dataclasses import dataclass, field
 
-from .errors import ParseError, UnsupportedError, VersionNotSupportedError
+from .errors import (
+    BodyTooLargeError,
+    HeadersTooLargeError,
+    ParseError,
+    UnsupportedError,
+    UriTooLongError,
+    VersionNotSupportedError,
+)
 from .headers import Headers
 
 __all__ = [
@@ -124,6 +131,7 @@ class RequestParser:
         self._headers = Headers()
         self._trailers = Headers()
         self._head_bytes = 0
+        self._body_bytes = 0
         self._remaining = 0
 
     def feed(self, data: bytes) -> None:
@@ -135,12 +143,14 @@ class RequestParser:
         while True:
             state = self._state
             if state is _State.START:
-                line = self._line(self.limits.max_line)
+                line = self._line(self.limits.max_line, UriTooLongError)
                 if line is None:
                     return Pending.NEED_DATA
-                self._start_line(line)
+                # RFC 9112 2.2: ignore empty lines before the request line.
+                if line:
+                    self._start_line(line)
             elif state is _State.HEADERS:
-                line = self._line(self.limits.max_header_line)
+                line = self._line(self.limits.max_header_line, HeadersTooLargeError)
                 if line is None:
                     return Pending.NEED_DATA
                 if line:
@@ -148,7 +158,7 @@ class RequestParser:
                     continue
                 return self._finish_head()
             elif state is _State.CHUNK_SIZE:
-                line = self._line(self.limits.max_chunk_line)
+                line = self._line(self.limits.max_chunk_line, ParseError)
                 if line is None:
                     return Pending.NEED_DATA
                 self._chunk_size_line(line)
@@ -167,7 +177,7 @@ class RequestParser:
                 del self._buf[:2]
                 self._state = _State.CHUNK_SIZE
             elif state is _State.TRAILERS:
-                line = self._line(self.limits.max_header_line)
+                line = self._line(self.limits.max_header_line, HeadersTooLargeError)
                 if line is None:
                     return Pending.NEED_DATA
                 if line:
@@ -193,23 +203,32 @@ class RequestParser:
         self._headers = Headers()
         self._trailers = Headers()
         self._head_bytes = 0
+        self._body_bytes = 0
 
-    def _line(self, limit: int) -> bytes | None:
-        """Remove and return one CRLF-terminated line, without the CRLF."""
+    def _line(self, limit: int, too_long: type[ParseError]) -> bytes | None:
+        """Remove and return one CRLF-terminated line, without the CRLF.
+
+        Raises ``too_long`` as soon as the buffered part of the line
+        exceeds ``limit``, without waiting for its end. Head and trailer
+        lines also count towards ``max_header_bytes``.
+        """
         end = self._buf.find(b"\n", self._scan)
         if end < 0:
             if len(self._buf) > limit + 1:
-                raise ParseError("line too long")
+                raise too_long(f"line exceeds {limit} bytes")
             self._scan = len(self._buf)
             return None
         if end == 0 or self._buf[end - 1] != 0x0D:
             raise ParseError("bare LF line ending")
         line = bytes(self._buf[: end - 1])
         if len(line) > limit:
-            raise ParseError("line too long")
+            raise too_long(f"line exceeds {limit} bytes")
         del self._buf[: end + 1]
         self._scan = 0
-        self._head_bytes += end + 1
+        if self._state is not _State.CHUNK_SIZE:
+            self._head_bytes += end + 1
+            if self._head_bytes > self.limits.max_header_bytes:
+                raise HeadersTooLargeError("header section too large")
         return line
 
     def _take(self, limit: int) -> bytes:
@@ -241,6 +260,8 @@ class RequestParser:
         value = value.strip(b" \t")
         if not _FIELD_VALUE.fullmatch(value):
             raise ParseError("invalid character in header field value")
+        if len(into) >= self.limits.max_headers:
+            raise HeadersTooLargeError("too many header fields")
         into.add(name.decode("ascii"), value.decode("latin-1"))
 
     def _finish_head(self) -> RequestHead:
@@ -262,8 +283,14 @@ class RequestParser:
             return head
         head.content_length = _content_length(headers)
         self._remaining = head.content_length or 0
+        self._check_body_size(self._remaining)
         self._state = _State.BODY
         return head
+
+    def _check_body_size(self, size: int) -> None:
+        limit = self.limits.max_body
+        if limit is not None and size > limit:
+            raise BodyTooLargeError(f"body exceeds {limit} bytes")
 
     def _chunk_size_line(self, line: bytes) -> None:
         size, _, extension = line.partition(b";")
@@ -271,6 +298,8 @@ class RequestParser:
         if not _CHUNK_SIZE.fullmatch(size) or not _FIELD_VALUE.fullmatch(extension):
             raise ParseError("invalid chunk size line")
         self._remaining = int(size, 16)
+        self._body_bytes += self._remaining
+        self._check_body_size(self._body_bytes)
         self._state = _State.CHUNK_DATA if self._remaining else _State.TRAILERS
 
 
