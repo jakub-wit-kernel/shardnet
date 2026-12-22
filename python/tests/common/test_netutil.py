@@ -123,3 +123,24 @@ def test_free_port() -> None:
     port = free_port()
     assert 0 < port < 65536
     assert 0 < free_port(kind=socket.SOCK_DGRAM) < 65536
+
+
+async def test_accepted_connections_get_tcp_nodelay() -> None:
+    # asyncio only sets TCP_NODELAY on sockets whose proto is IPPROTO_TCP,
+    # and accepted sockets inherit it from the listener.
+    sock = bind_tcp("127.0.0.1", 0)
+    port = sock.getsockname()[1]
+    assert sock.proto == socket.IPPROTO_TCP
+    seen: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def handle(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        raw = w.get_extra_info("socket")
+        seen.set_result(raw.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+        w.close()
+
+    server = await asyncio.start_server(handle, sock=sock)
+    async with server:
+        _, writer = await asyncio.open_connection("127.0.0.1", port)
+        assert await asyncio.wait_for(seen, 2) == 1
+        writer.close()
+        await writer.wait_closed()

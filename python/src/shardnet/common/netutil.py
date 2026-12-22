@@ -87,9 +87,9 @@ def sockaddr_family(host: str) -> socket.AddressFamily:
 
 
 def _reusable_socket(
-    host: str, kind: socket.SocketKind, reuse_port: bool
+    host: str, kind: socket.SocketKind, proto: int, reuse_port: bool
 ) -> socket.socket:
-    sock = socket.socket(sockaddr_family(host), kind)
+    sock = socket.socket(sockaddr_family(host), kind, proto)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if reuse_port:
@@ -103,8 +103,20 @@ def _reusable_socket(
 def bind_tcp(
     host: str, port: int, *, backlog: int = 1024, reuse_port: bool = True
 ) -> socket.socket:
-    """Non-blocking listening TCP socket. Port 0 picks a free port."""
-    sock = _reusable_socket(host, socket.SOCK_STREAM, reuse_port)
+    """Non-blocking listening TCP socket. Port 0 picks a free port.
+
+    The socket is created with ``IPPROTO_TCP`` rather than protocol 0.
+    Accepted sockets inherit that, and asyncio only enables TCP_NODELAY on
+    sockets that say they are TCP. Without it, small keep-alive responses
+    wait out Nagle's algorithm and the peer's delayed ACK, about 40 ms
+    each.
+
+    When handing the socket to ``loop.create_server(sock=...)`` or
+    ``asyncio.start_server(sock=...)``, pass ``backlog=`` too: asyncio
+    calls ``listen()`` again with its own default of 100, which would
+    silently replace the backlog set here.
+    """
+    sock = _reusable_socket(host, socket.SOCK_STREAM, socket.IPPROTO_TCP, reuse_port)
     try:
         sock.bind((host, port))
         sock.listen(backlog)
@@ -117,7 +129,7 @@ def bind_tcp(
 
 def bind_udp(host: str, port: int, *, reuse_port: bool = True) -> socket.socket:
     """Non-blocking bound UDP socket. Port 0 picks a free port."""
-    sock = _reusable_socket(host, socket.SOCK_DGRAM, reuse_port)
+    sock = _reusable_socket(host, socket.SOCK_DGRAM, socket.IPPROTO_UDP, reuse_port)
     try:
         sock.bind((host, port))
         sock.setblocking(False)
