@@ -7,6 +7,6 @@ Importing this package registers every command in
 
 from __future__ import annotations
 
-from . import connection, strings
+from . import connection, keys, strings
 
-__all__ = ["connection", "strings"]
+__all__ = ["connection", "keys", "strings"]

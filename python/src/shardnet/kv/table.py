@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Final, Generic, TypeVar, overload
 
 __all__ = ["ScanTable"]
@@ -169,6 +169,10 @@ class ScanTable(Generic[V]):
         if self._new is not None:
             out.extend(b for b in self._new if b is not None)
         return out
+
+    def __iter__(self) -> Iterator[bytes]:
+        """Iterate over a snapshot of the keys, so the loop body may write."""
+        return iter(self.keys())
 
     def keys(self) -> list[bytes]:
         """A snapshot of the keys, safe to hold while the table changes."""
