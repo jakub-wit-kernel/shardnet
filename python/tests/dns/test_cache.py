@@ -202,3 +202,41 @@ def test_cname_answers_for_cname_queries_are_positive(clock: Clock) -> None:
     hit = cache.get(q)
     assert hit is not None
     assert hit.authority == []
+
+
+def fill(cache: Cache, *names: str) -> None:
+    for name in names:
+        cache.put(
+            question(name), response(f"{name} 60 IN A 192.0.2.1", q=question(name))
+        )
+
+
+def test_lru_eviction(clock: Clock) -> None:
+    cache = Cache(max_entries=2, clock=clock)
+    fill(cache, "a.example.", "b.example.")
+    assert cache.get(question("a.example.")) is not None  # a is now most recent
+    fill(cache, "c.example.")
+    assert len(cache) == 2
+    assert cache.evictions == 1
+    assert cache.get(question("b.example.")) is None
+    assert cache.get(question("a.example.")) is not None
+    assert cache.get(question("c.example.")) is not None
+
+
+def test_replacing_an_entry_does_not_evict(clock: Clock) -> None:
+    cache = Cache(max_entries=2, clock=clock)
+    fill(cache, "a.example.", "b.example.", "a.example.")
+    assert len(cache) == 2
+    assert cache.evictions == 0
+
+
+def test_size_bound_holds_under_many_names(clock: Clock) -> None:
+    cache = Cache(max_entries=50, clock=clock)
+    fill(cache, *(f"n{i}.example." for i in range(500)))
+    assert len(cache) == 50
+    assert cache.evictions == 450
+
+
+def test_bad_size() -> None:
+    with pytest.raises(ValueError, match="max_entries"):
+        Cache(max_entries=0)

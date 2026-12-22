@@ -12,6 +12,9 @@ Negative answers (NXDOMAIN and NODATA) are cached per RFC 2308 for
 when the response carries the SOA that justifies that time; the SOA is
 kept so it can be served again with its decayed TTL.
 
+The cache holds at most ``max_entries`` entries and evicts the least
+recently used one, so memory stays bounded whatever clients ask for.
+
 The additional section is not cached: it is only a hint, and keeping
 it would let one response plant addresses for names nobody asked about.
 """
@@ -66,6 +69,7 @@ class Cache:
     def __init__(
         self,
         *,
+        max_entries: int = 10000,
         min_ttl: int = 0,
         max_ttl: int = 86400,
         max_negative_ttl: int = 3600,
@@ -73,6 +77,9 @@ class Cache:
     ) -> None:
         if not 0 <= min_ttl <= max_ttl:
             raise ValueError("need 0 <= min_ttl <= max_ttl")
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1")
+        self.max_entries = max_entries
         self.min_ttl = min_ttl
         self.max_ttl = max_ttl
         self.max_negative_ttl = max_negative_ttl
@@ -80,6 +87,7 @@ class Cache:
         self._entries: OrderedDict[_Key, _Entry] = OrderedDict()
         self.hits = 0
         self.misses = 0
+        self.evictions = 0
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -101,6 +109,7 @@ class Cache:
             self.misses += 1
             return None
         self.hits += 1
+        self._entries.move_to_end(key)
         elapsed = int(now - entry.stored_at)
         return CachedAnswer(
             entry.rcode,
@@ -148,3 +157,6 @@ class Cache:
         key = self._key(question)
         self._entries[key] = _Entry(rcode, answer, authority, now, now + ttl)
         self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+            self.evictions += 1
