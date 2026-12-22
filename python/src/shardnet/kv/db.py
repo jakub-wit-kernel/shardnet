@@ -326,6 +326,7 @@ class Keyspace:
         self.hits = 0
         self.misses = 0
         self._now: int | None = None
+        self._frozen = 0
         self._touched: dict[tuple[int, bytes], Database] = {}
 
     def now(self) -> int:
@@ -333,11 +334,18 @@ class Keyspace:
         return self._now if self._now is not None else self.clock.now_ms()
 
     def freeze_time(self) -> None:
-        """Pin :meth:`now` so one command sees one consistent instant."""
-        self._now = self.clock.now_ms()
+        """Pin :meth:`now` so one command sees one consistent instant.
+
+        Nests: the commands inside EXEC share the instant EXEC froze.
+        """
+        if self._frozen == 0:
+            self._now = self.clock.now_ms()
+        self._frozen += 1
 
     def unfreeze_time(self) -> None:
-        self._now = None
+        self._frozen -= 1
+        if self._frozen == 0:
+            self._now = None
 
     def touch(self, db: Database, key: bytes) -> None:
         self._touched[(db.index, key)] = db

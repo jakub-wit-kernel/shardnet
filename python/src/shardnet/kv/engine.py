@@ -30,12 +30,14 @@ from .db import Clock, Database, Keyspace, KeyspaceEvents
 from .errors import arity_error
 from .pubsub import PubSubHub
 from .registry import COMMANDS, CommandSpec
-from .resp import ReplyError
+from .resp import ReplyError, SimpleString
 from .session import Session
 
 __all__ = ["CommandStats", "Engine"]
 
 log = get_logger("kv")
+
+QUEUED = SimpleString(b"QUEUED")
 
 Propagator = Callable[[int, list[list[bytes]]], None]
 
@@ -87,6 +89,8 @@ class Engine(KeyspaceEvents):
         self.stats = EngineStats()
         self.propagators: list[Propagator] = []
         self.pubsub = PubSubHub()
+        # (db, key) -> sessions WATCHing it.
+        self.watchers: dict[tuple[int, bytes], set[Session]] = {}
         self._propagate_as: list[list[bytes]] | None = None
 
     # -- sessions ---------------------------------------------------------
@@ -105,6 +109,7 @@ class Engine(KeyspaceEvents):
         """Forget a session whose connection is gone."""
         session.closing = True
         self.pubsub.drop(session)
+        self.unwatch_all(session)
         self.sessions.pop(session.id, None)
 
     # -- execution --------------------------------------------------------
@@ -132,10 +137,20 @@ class Engine(KeyspaceEvents):
                     "context"
                 ),
             )
+        if session.multi is not None and "tx" not in spec.flags:
+            if "nomulti" in spec.flags:
+                return self._reject(
+                    session, ReplyError("ERR Command not allowed inside a transaction")
+                )
+            session.multi.append(argv)
+            return QUEUED
         return self.call(session, spec, argv)
 
     def _reject(self, session: Session, error: ReplyError) -> ReplyError:
         self.stats.errors += 1
+        if session.multi is not None:
+            # A command that cannot even be queued dooms the transaction.
+            session.multi_error = True
         return error
 
     def call(self, session: Session, spec: CommandSpec, argv: list[bytes]) -> Any:
@@ -181,6 +196,72 @@ class Engine(KeyspaceEvents):
     def propagate(self, db_index: int, commands: list[list[bytes]]) -> None:
         for sink in self.propagators:
             sink(db_index, commands)
+
+    # -- transactions -------------------------------------------------------
+
+    def run_transaction(self, session: Session, queued: list[list[bytes]]) -> list[Any]:
+        """Execute queued commands back to back; errors become array entries.
+
+        Writes are propagated wrapped in MULTI/EXEC so a replayed log
+        applies the transaction atomically or not at all.
+        """
+        logged: list[tuple[int, list[list[bytes]]]] = []
+        sinks, self.propagators = (
+            self.propagators,
+            [lambda db, cmds: logged.append((db, cmds))],
+        )
+        replies: list[Any] = []
+        self.keyspace.freeze_time()
+        try:
+            for argv in queued:
+                # Queueing already proved the command exists.
+                spec = COMMANDS[argv[0].lower()]
+                replies.append(self.call(session, spec, argv))
+        finally:
+            self.keyspace.unfreeze_time()
+            self.propagators = sinks
+        if logged:
+            self.propagate(logged[0][0], [[b"MULTI"]])
+            for db, cmds in logged:
+                self.propagate(db, cmds)
+            self.propagate(logged[-1][0], [[b"EXEC"]])
+        return replies
+
+    def end_transaction(self, session: Session) -> None:
+        session.multi = None
+        session.multi_error = False
+        self.unwatch_all(session)
+
+    def watch(self, session: Session, key: bytes) -> None:
+        ident = (session.db_index, key)
+        if ident in session.watched:
+            return
+        session.watched[ident] = session.db.exists(key)
+        self.watchers.setdefault(ident, set()).add(session)
+
+    def unwatch_all(self, session: Session) -> None:
+        for ident in session.watched:
+            sessions = self.watchers.get(ident)
+            if sessions is not None:
+                sessions.discard(session)
+                if not sessions:
+                    del self.watchers[ident]
+        session.watched.clear()
+        session.watch_dirty = False
+
+    def watch_failed(self, session: Session) -> bool:
+        """True if a watched key changed, or expired, since WATCH."""
+        if session.watch_dirty:
+            return True
+        dbs = self.keyspace.dbs
+        return any(
+            existed and not dbs[db].exists(key)
+            for (db, key), existed in session.watched.items()
+        )
+
+    def _touch_watchers(self, db: int, key: bytes) -> None:
+        for session in self.watchers.get((db, key), ()):
+            session.watch_dirty = True
 
     # -- housekeeping -------------------------------------------------------
 
@@ -238,6 +319,15 @@ class Engine(KeyspaceEvents):
                 session.close()
 
     # -- keyspace events ----------------------------------------------------
+
+    def modified(self, db: Database, key: bytes) -> None:
+        if self.watchers:
+            self._touch_watchers(db.index, key)
+
+    def flushed(self, db: Database) -> None:
+        for index, key in list(self.watchers):
+            if index == db.index and db.exists(key):
+                self._touch_watchers(index, key)
 
     def expired(self, db: Database, key: bytes) -> None:
         self.propagate(db.index, [[b"DEL", key]])

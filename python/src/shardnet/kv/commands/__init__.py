@@ -7,7 +7,18 @@ Importing this package registers every command in
 
 from __future__ import annotations
 
-from . import client, connection, hashes, keys, lists, pubsub, sets, strings, zsets
+from . import (
+    client,
+    connection,
+    hashes,
+    keys,
+    lists,
+    pubsub,
+    sets,
+    strings,
+    tx,
+    zsets,
+)
 
 __all__ = [
     "client",
@@ -18,5 +29,6 @@ __all__ = [
     "pubsub",
     "sets",
     "strings",
+    "tx",
     "zsets",
 ]
