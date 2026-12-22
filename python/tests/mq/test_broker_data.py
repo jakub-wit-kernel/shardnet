@@ -13,7 +13,7 @@ from shardnet.mq.errors import ErrorCode, MQError
 from shardnet.mq.records import build_batch, decode_batch, iter_batches
 
 from .conftest import OpenRaw, StartBroker
-from .helpers import RawConnection
+from .helpers import RawConnection, wait_for
 
 
 def batch(*values: bytes, ts: int = 1000) -> bytes:
@@ -211,7 +211,7 @@ async def test_long_poll_wakes_on_append(
 ) -> None:
     loop = asyncio.get_running_loop()
     rid = conn.send(m.ApiKey.FETCH, fetch_req("t", 1, 0, wait=5000, min_bytes=1), 1)
-    await asyncio.sleep(0.05)
+    await wait_for(lambda: broker.inflight_requests == 1)
     started = loop.time()
     writer = await open_raw(broker)
     await produce(writer, "t", 1, batch(b"wake"))
@@ -254,7 +254,7 @@ async def test_long_poll_ends_when_topic_is_deleted(
     conn: RawConnection, broker: Broker
 ) -> None:
     rid = conn.send(m.ApiKey.FETCH, fetch_req("t", 0, 0, wait=5000, min_bytes=1), 1)
-    await asyncio.sleep(0.05)
+    await wait_for(lambda: broker.inflight_requests == 1)
     await broker.delete_topic("t")
     frame = await conn.receive()
     assert frame.request_id == rid
@@ -277,7 +277,7 @@ async def test_stop_answers_pending_long_polls(
     broker.topics.create("t", 1)
     conn = await open_raw(broker)
     rid = conn.send(m.ApiKey.FETCH, fetch_req("t", 0, 0, wait=30_000, min_bytes=1), 1)
-    await asyncio.sleep(0.05)
+    await wait_for(lambda: broker.inflight_requests == 1)
     loop = asyncio.get_running_loop()
     started = loop.time()
     stopping = asyncio.create_task(broker.stop(drain=5))

@@ -260,6 +260,11 @@ class Broker:
     def connection_count(self) -> int:
         return len(self._connections)
 
+    @property
+    def inflight_requests(self) -> int:
+        """Requests being handled, including parked long polls and joins."""
+        return sum(len(conn.tasks) for conn in self._connections)
+
     async def dispatch(self, frame: Frame, client: ClientInfo) -> Frame | None:
         """Run one request; return the response frame (None for acks=0)."""
         try:
@@ -312,6 +317,7 @@ class Broker:
         await self.groups.shutdown()
         tasks = [t for conn in self._connections for t in conn.tasks]
         if tasks:
+            log.info("draining %d request(s) for up to %.1fs", len(tasks), drain)
             _, pending = await asyncio.wait(tasks, timeout=drain)
             for task in pending:
                 task.cancel()

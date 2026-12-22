@@ -9,6 +9,7 @@ import pytest
 
 from shardnet.mq import messages as m
 from shardnet.mq.broker import Broker
+from shardnet.mq.coordinator import GroupState
 from shardnet.mq.errors import ErrorCode
 
 from .conftest import OpenRaw, StartBroker
@@ -46,6 +47,11 @@ async def sync(
     resp = await conn.call(m.ApiKey.SYNC_GROUP, req)
     assert isinstance(resp, m.SyncGroupResponse)
     return resp
+
+
+def state(broker: Broker, group_id: str = "g") -> GroupState | None:
+    group = broker.groups.describe(group_id)
+    return None if group is None else group.state
 
 
 def commit_req(
@@ -98,7 +104,7 @@ async def test_rebalance_between_two_connections(
     first = await join(a)
     await sync(a, 1, first.member_id)
     b_join = asyncio.create_task(join(b))
-    await asyncio.sleep(0.05)
+    await wait_for(lambda: state(ready) is GroupState.PREPARING_REBALANCE)
     hb = await a.call(m.ApiKey.HEARTBEAT, m.HeartbeatRequest("g", 1, first.member_id))
     assert isinstance(hb, m.HeartbeatResponse)
     assert hb.error == ErrorCode.REBALANCE_IN_PROGRESS
@@ -213,6 +219,6 @@ async def test_stop_releases_members_waiting_to_join(
     first = await join(a)
     await sync(a, 1, first.member_id)
     pending = asyncio.create_task(join(b))
-    await asyncio.sleep(0.05)
+    await wait_for(lambda: state(broker) is GroupState.PREPARING_REBALANCE)
     await broker.stop(drain=2)
     assert (await pending).error == ErrorCode.BROKER_SHUTTING_DOWN
