@@ -5,9 +5,15 @@ import pytest
 
 from shardnet.dns.constants import Flag, Opcode, Rcode, RRClass, RRType
 from shardnet.dns.errors import TextError, WireError
-from shardnet.dns.message import Message, Question, ResourceRecord, parse_rr_fields
-from shardnet.dns.name import Name
-from shardnet.dns.rdata import GenericRdata
+from shardnet.dns.message import (
+    Edns,
+    Message,
+    Question,
+    ResourceRecord,
+    parse_rr_fields,
+)
+from shardnet.dns.name import ROOT, Name
+from shardnet.dns.rdata import OPT, GenericRdata
 from shardnet.dns.text import tokenize
 
 WWW = Name.from_text("www.example.com.")
@@ -154,3 +160,74 @@ def test_rdlength_overrunning_the_message() -> None:
     data[-6] = 0x10  # rdlength high byte
     with pytest.raises(WireError, match="truncated"):
         Message.from_wire(bytes(data))
+
+
+def test_edns_round_trip() -> None:
+    msg = sample()
+    msg.edns = Edns(payload=4096, dnssec_ok=True, options=((10, b"cookie!!"),))
+    data = msg.to_wire()
+    back = Message.from_wire(data)
+    assert back.edns == msg.edns
+    assert back.additional == msg.additional
+    assert back == msg
+    # The OPT record is counted in ARCOUNT but kept out of .additional.
+    assert data[10:12] == b"\x00\x02"
+
+
+def test_extended_rcode_travels_in_the_opt_record() -> None:
+    msg = Message(id=1, flags=Flag.QR, rcode=Rcode.BADVERS, edns=Edns(version=0))
+    data = msg.to_wire()
+    assert data[3] & 0xF == 0  # BADVERS is 16: the low 4 bits are zero
+    back = Message.from_wire(data)
+    assert back.rcode == Rcode.BADVERS
+    assert Message.from_wire(Message(rcode=0xFFF, edns=Edns()).to_wire()).rcode == 0xFFF
+    with pytest.raises(ValueError, match="12 bits"):
+        Message(rcode=0x1000, edns=Edns()).to_wire()
+
+
+def test_edns_version_and_payload() -> None:
+    back = Message.from_wire(Message(edns=Edns(payload=512, version=1)).to_wire())
+    assert back.edns == Edns(payload=512, version=1)
+
+
+def opt_record(name: Name = ROOT) -> ResourceRecord:
+    return ResourceRecord(name, RRType.OPT, 1232, 0, OPT())
+
+
+def raw_message(**sections: list[ResourceRecord]) -> bytes:
+    # Encode OPT records exactly where the test puts them.
+    return Message(**sections).to_wire()  # type: ignore[arg-type]
+
+
+def test_two_opt_records_are_malformed() -> None:
+    data = raw_message(additional=[opt_record(), opt_record()])
+    with pytest.raises(WireError, match="more than one OPT"):
+        Message.from_wire(data)
+
+
+def test_opt_outside_additional_is_malformed() -> None:
+    with pytest.raises(WireError, match="outside the additional"):
+        Message.from_wire(raw_message(answer=[opt_record()]))
+
+
+def test_opt_owner_must_be_root() -> None:
+    with pytest.raises(WireError, match="root"):
+        Message.from_wire(raw_message(additional=[opt_record(WWW)]))
+
+
+def test_opt_options_text_round_trip() -> None:
+    rdata = OPT(((10, b"\x01\x02"), (12, b"")))
+    assert rdata.to_text() == "10:0102 12:"
+    assert OPT.from_text(tokenize(rdata.to_text())) == rdata
+    with pytest.raises(TextError, match="code:hex"):
+        OPT.from_text(tokenize("10"))
+    with pytest.raises(TextError, match="bad hex"):
+        OPT.from_text(tokenize("10:zz"))
+
+
+def test_truncated_edns_option() -> None:
+    record = ResourceRecord(
+        ROOT, RRType.OPT, 1232, 0, GenericRdata(b"\x00\x0a\x00\x05ab")
+    )
+    with pytest.raises(WireError, match="truncated"):
+        Message.from_wire(Message(additional=[record]).to_wire())

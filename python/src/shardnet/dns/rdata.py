@@ -34,6 +34,7 @@ __all__ = [
     "CNAME",
     "MX",
     "NS",
+    "OPT",
     "PTR",
     "SOA",
     "SRV",
@@ -414,6 +415,51 @@ class CAA(Rdata):
         tag = tokens[1].text.encode()
         _check_caa_tag(tag, TextError)
         return cls(parse_int(tokens[0], 8, "CAA flags"), tag, decode_string(tokens[2]))
+
+
+@_register(RRType.OPT)
+@dataclass(frozen=True, slots=True)
+class OPT(Rdata):
+    """EDNS0 options as ``(code, data)`` pairs (RFC 6891).
+
+    The OPT pseudo-record's class and TTL fields hold the UDP payload size,
+    extended RCODE, version and flags; :class:`~.message.Edns` owns those.
+    OPT has no zone-file form, so its text form, ``code:hex`` pairs, is
+    this package's own, chosen to round-trip.
+    """
+
+    options: tuple[tuple[int, bytes], ...] = ()
+
+    def to_wire(self, w: Writer, *, compress: bool = True) -> None:
+        for code, data in self.options:
+            w.u16(code)
+            w.u16(len(data))
+            w.write(data)
+
+    @classmethod
+    def from_wire(cls, r: Reader) -> Self:
+        options: list[tuple[int, bytes]] = []
+        while r.remaining():
+            code = r.u16()
+            options.append((code, r.read(r.u16())))
+        return cls(tuple(options))
+
+    def to_text(self, origin: Name | None = None) -> str:
+        return " ".join(f"{code}:{data.hex()}" for code, data in self.options)
+
+    @classmethod
+    def from_text(cls, tokens: Sequence[Token], origin: Name | None = None) -> Self:
+        options: list[tuple[int, bytes]] = []
+        for token in tokens:
+            code, sep, hexdata = token.text.partition(":")
+            if not sep:
+                raise TextError(f"EDNS option must be code:hex, got {token.text!r}")
+            try:
+                data = bytes.fromhex(hexdata)
+            except ValueError:
+                raise TextError(f"bad hex in EDNS option {token.text!r}") from None
+            options.append((parse_int(code, 16, "EDNS option code"), data))
+        return cls(tuple(options))
 
 
 def decode_rdata(rrtype: int, r: Reader) -> Rdata:

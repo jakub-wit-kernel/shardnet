@@ -19,19 +19,21 @@ from .constants import (
     Opcode,
     Rcode,
     RRClass,
+    RRType,
     class_from_text,
     class_to_text,
     type_from_text,
     type_to_text,
 )
 from .errors import TextError, WireError
-from .name import Name
-from .rdata import Rdata, decode_rdata, rdata_from_text
+from .name import ROOT, Name
+from .rdata import OPT, Rdata, decode_rdata, rdata_from_text
 from .text import MAX_TTL, Token, parse_ttl, tokenize
 from .wire import Reader, Writer
 
 __all__ = [
     "HEADER_SIZE",
+    "Edns",
     "Message",
     "Question",
     "ResourceRecord",
@@ -179,6 +181,38 @@ def parse_rr_fields(
     return ttl, rrclass, rrtype, tokens[i + 1 :]
 
 
+@dataclass(frozen=True, slots=True)
+class Edns:
+    """EDNS0 parameters carried by the OPT pseudo-record (RFC 6891)."""
+
+    payload: int = 1232
+    version: int = 0
+    dnssec_ok: bool = False
+    options: tuple[tuple[int, bytes], ...] = ()
+
+    def to_record(self, rcode: int) -> ResourceRecord:
+        """The OPT record, carrying the upper 8 bits of ``rcode``."""
+        ttl = (rcode >> 4) << 24 | (self.version & 0xFF) << 16
+        if self.dnssec_ok:
+            ttl |= 0x8000
+        return ResourceRecord(ROOT, RRType.OPT, self.payload, ttl, OPT(self.options))
+
+    @classmethod
+    def from_record(cls, rr: ResourceRecord) -> tuple[Edns, int]:
+        """The EDNS parameters and the extended RCODE bits (already shifted)."""
+        if not rr.name.is_root():
+            raise WireError("OPT record owner must be the root")
+        if not isinstance(rr.rdata, OPT):
+            raise WireError("OPT record without OPT rdata")
+        edns = cls(
+            payload=rr.rrclass,
+            version=(rr.ttl >> 16) & 0xFF,
+            dnssec_ok=bool(rr.ttl & 0x8000),
+            options=rr.rdata.options,
+        )
+        return edns, (rr.ttl >> 24) << 4
+
+
 @dataclass(slots=True)
 class Message:
     """A DNS message (see the module docstring)."""
@@ -191,6 +225,7 @@ class Message:
     answer: list[ResourceRecord] = field(default_factory=list)
     authority: list[ResourceRecord] = field(default_factory=list)
     additional: list[ResourceRecord] = field(default_factory=list)
+    edns: Edns | None = None
 
     @property
     def question(self) -> Question:
@@ -209,15 +244,22 @@ class Message:
         )
 
     def _header_word(self) -> int:
-        if self.rcode > 0xF:
+        if self.rcode > 0xF and self.edns is None:
             raise ValueError(f"rcode {self.rcode} needs EDNS")
-        return int(self.flags) | (self.opcode & 0xF) << 11 | self.rcode
+        if self.rcode > 0xFFF:
+            raise ValueError(f"rcode {self.rcode} does not fit in 12 bits")
+        return int(self.flags) | (self.opcode & 0xF) << 11 | (self.rcode & 0xF)
+
+    def _wire_additional(self) -> list[ResourceRecord]:
+        if self.edns is None:
+            return self.additional
+        return [*self.additional, self.edns.to_record(self.rcode)]
 
     def to_wire(self) -> bytes:
         w = Writer()
         w.u16(self.id)
         w.u16(self._header_word())
-        sections = (self.answer, self.authority, self.additional)
+        sections = (self.answer, self.authority, self._wire_additional())
         for count in (len(self.questions), *(len(s) for s in sections)):
             w.u16(count)
         for q in self.questions:
@@ -247,6 +289,9 @@ class Message:
         ):
             for _ in range(count):
                 rr = ResourceRecord.from_wire(r)
+                if rr.rrtype == RRType.OPT:
+                    msg._take_opt(rr, section is msg.additional)
+                    continue
                 if rr.ttl > MAX_TTL:
                     # RFC 2181 section 8: treat TTLs with the top bit set as 0.
                     rr = rr.with_ttl(0)
@@ -254,3 +299,11 @@ class Message:
         if r.remaining():
             raise WireError(f"{r.remaining()} trailing bytes after the message")
         return msg
+
+    def _take_opt(self, rr: ResourceRecord, in_additional: bool) -> None:
+        if not in_additional:
+            raise WireError("OPT record outside the additional section")
+        if self.edns is not None:
+            raise WireError("more than one OPT record")
+        self.edns, extended = Edns.from_record(rr)
+        self.rcode |= extended
