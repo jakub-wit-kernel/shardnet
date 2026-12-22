@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+import time
 import tomllib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -130,11 +131,15 @@ class RunningGateway:
 
 
 @contextlib.asynccontextmanager
-async def running_gateway(toml: str) -> AsyncIterator[RunningGateway]:
+async def running_gateway(
+    toml: str, clock: Callable[[], float] = time.monotonic
+) -> AsyncIterator[RunningGateway]:
     """Run a Proxy for the config ``toml`` behind a shardnet.http server."""
-    state = GatewayState(parse_config(tomllib.loads(toml)))
     metrics = GatewayMetrics()
-    proxy = Proxy(lambda: state, metrics=metrics)
+    state = GatewayState(
+        parse_config(tomllib.loads(toml)), clock=clock, on_eject=metrics.ejected
+    )
+    proxy = Proxy(lambda: state, metrics=metrics, clock=clock)
     server = HttpServer(
         proxy, "127.0.0.1", 0, config=server_config(state.config.listeners[0])
     )
@@ -158,3 +163,16 @@ def client() -> HttpClient:
     return HttpClient(
         ClientConfig(decompress=False, read_timeout=TIMEOUT, max_redirects=0)
     )
+
+
+class FakeClock:
+    """A monotonic clock that only moves when told to."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds

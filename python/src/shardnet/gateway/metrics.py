@@ -26,6 +26,7 @@ from shardnet.runtime.metrics import (
 )
 
 from .breaker import BreakerState
+from .endpoint import Endpoint
 from .state import GatewayState
 
 __all__ = ["NO_ROUTE", "GatewayMetrics", "status_class"]
@@ -105,6 +106,10 @@ class GatewayMetrics:
         """Record one finished request."""
         self.requests.labels(route, status_class(status), upstream).inc()
         self.duration.labels(route).observe(seconds)
+
+    def ejected(self, upstream: str, endpoint: Endpoint, duration: float) -> None:
+        """An :data:`~.state.EjectHook` counting ejections."""
+        self.ejections.labels(upstream).inc()
 
     def watch(
         self,

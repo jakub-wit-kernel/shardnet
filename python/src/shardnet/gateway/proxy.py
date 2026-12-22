@@ -619,7 +619,7 @@ class Proxy:
                 )
             tried.add(ep.key)
             try:
-                response = await self._attempt(call, ep)
+                response = await self._guarded_attempt(call, ep)
             except _AttemptFailedError as e:
                 if not self._may_retry(call, e.failure, retries):
                     raise e.error from None
@@ -636,6 +636,36 @@ class Proxy:
             delay = route.backoff.delay(retries)
             if delay > 0:
                 await asyncio.sleep(delay)
+
+    async def _guarded_attempt(self, call: _Call, ep: Endpoint) -> Response:
+        """One attempt, admitted and judged by the upstream's circuit breaker.
+
+        Failures before a response head and 5xx responses count against
+        the breaker; a request that ends without an outcome (the client
+        went away) gives its ticket back.
+        """
+        upstream = call.route.upstream
+        breaker = upstream.breaker
+        if breaker is None:
+            return await self._attempt(call, ep)
+        ticket = breaker.acquire()
+        if ticket is None:
+            self._reject(call.scope, "circuit_open")
+            raise GatewayError(
+                503,
+                f"circuit breaker for upstream {upstream.name!r} is open",
+                [("Retry-After", retry_after(breaker.retry_after()))],
+            )
+        try:
+            response = await self._attempt(call, ep)
+        except _AttemptFailedError:
+            breaker.record(ticket, success=False)
+            raise
+        except BaseException:
+            breaker.release(ticket)
+            raise
+        breaker.record(ticket, success=response.status < 500)
+        return response
 
     def _may_retry(self, call: _Call, failure: Failure, retries: int) -> bool:
         """Whether another attempt is allowed, spending retry budget if so."""
