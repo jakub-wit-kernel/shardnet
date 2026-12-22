@@ -231,3 +231,71 @@ def test_truncated_edns_option() -> None:
     )
     with pytest.raises(WireError, match="truncated"):
         Message.from_wire(Message(additional=[record]).to_wire())
+
+
+def big_answer(count: int) -> Message:
+    msg = Message(id=9, flags=Flag.QR | Flag.AA, questions=[Question(WWW, RRType.TXT)])
+    for i in range(count):
+        msg.answer.append(rr(f'www.example.com. 60 IN TXT "{i:03d}{"x" * 90}"'))
+    return msg
+
+
+def test_no_truncation_when_it_fits() -> None:
+    msg = sample()
+    assert msg.to_wire(512) == msg.to_wire()
+
+
+def test_answer_overflow_sets_tc_and_drops_the_whole_rrset() -> None:
+    data = big_answer(10).to_wire(512)
+    assert len(data) <= 512
+    back = Message.from_wire(data)
+    assert Flag.TC in back.flags
+    # All ten TXT records form one RRset: none may be sent on their own.
+    assert back.answer == []
+    assert back.questions == [Question(WWW, RRType.TXT)]
+
+
+def test_truncation_keeps_complete_rrsets() -> None:
+    msg = big_answer(0)
+    msg.answer.append(rr("www.example.com. 60 IN CNAME web.example.com."))
+    for i in range(8):
+        msg.answer.append(rr(f'web.example.com. 60 IN TXT "{i}{"y" * 90}"'))
+    back = Message.from_wire(msg.to_wire(512))
+    assert Flag.TC in back.flags
+    assert [r.rrtype for r in back.answer] == [RRType.CNAME]
+
+
+def test_additional_overflow_is_dropped_without_tc() -> None:
+    msg = sample()
+    for i in range(30):
+        msg.additional.append(rr(f"ns{i}.example.com. 60 IN AAAA 2001:db8::{i:x}"))
+    back = Message.from_wire(msg.to_wire(512))
+    assert Flag.TC not in back.flags
+    assert back.answer == msg.answer
+    assert back.authority == msg.authority
+    assert 0 < len(back.additional) < len(msg.additional)
+
+
+def test_authority_overflow_sets_tc_and_empties_additional() -> None:
+    msg = big_answer(0)
+    for i in range(40):
+        msg.authority.append(rr(f"example.com. 60 IN NS ns{i:02d}.example.net."))
+    msg.additional.append(rr("ns00.example.net. 60 IN A 192.0.2.1"))
+    back = Message.from_wire(msg.to_wire(512))
+    assert Flag.TC in back.flags
+    assert back.authority == []
+    assert back.additional == []
+
+
+def test_opt_record_survives_truncation() -> None:
+    msg = big_answer(10)
+    msg.edns = Edns(payload=512, options=((10, b"x" * 16),))
+    data = msg.to_wire(512)
+    assert len(data) <= 512
+    back = Message.from_wire(data)
+    assert back.edns == msg.edns
+    assert Flag.TC in back.flags
+
+
+def test_larger_limits_fit_more() -> None:
+    assert Flag.TC not in Message.from_wire(big_answer(10).to_wire(4096)).flags

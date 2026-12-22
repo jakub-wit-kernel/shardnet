@@ -181,6 +181,23 @@ def parse_rr_fields(
     return ttl, rrclass, rrtype, tokens[i + 1 :]
 
 
+def _rrsets(records: Sequence[ResourceRecord]) -> list[list[ResourceRecord]]:
+    """Group consecutive records with the same owner, type and class."""
+    groups: list[list[ResourceRecord]] = []
+    for rr in records:
+        if groups:
+            last = groups[-1][0]
+            if (last.name, last.rrtype, last.rrclass) == (
+                rr.name,
+                rr.rrtype,
+                rr.rrclass,
+            ):
+                groups[-1].append(rr)
+                continue
+        groups.append([rr])
+    return groups
+
+
 @dataclass(frozen=True, slots=True)
 class Edns:
     """EDNS0 parameters carried by the OPT pseudo-record (RFC 6891)."""
@@ -250,23 +267,48 @@ class Message:
             raise ValueError(f"rcode {self.rcode} does not fit in 12 bits")
         return int(self.flags) | (self.opcode & 0xF) << 11 | (self.rcode & 0xF)
 
-    def _wire_additional(self) -> list[ResourceRecord]:
-        if self.edns is None:
-            return self.additional
-        return [*self.additional, self.edns.to_record(self.rcode)]
+    def to_wire(self, max_size: int | None = None) -> bytes:
+        """Encode; with ``max_size``, truncate to fit and set TC if needed.
 
-    def to_wire(self) -> bytes:
+        Truncation drops whole RRsets from the end, never part of one
+        (RFC 2181 section 9). Losing answer or authority data sets TC so
+        the client retries over TCP; losing additional data does not,
+        since that section is optional. The OPT record is always kept,
+        because the client needs it to learn our payload size.
+        """
         w = Writer()
         w.u16(self.id)
         w.u16(self._header_word())
-        sections = (self.answer, self.authority, self._wire_additional())
-        for count in (len(self.questions), *(len(s) for s in sections)):
-            w.u16(count)
+        w.write(bytes(8))  # section counts, patched below
         for q in self.questions:
             q.to_wire(w)
-        for section in sections:
-            for rr in section:
-                rr.to_wire(w)
+        opt = None if self.edns is None else self.edns.to_record(self.rcode)
+        limit = None
+        if max_size is not None:
+            limit = max_size - (0 if opt is None else 11 + len(opt.rdata.to_bytes()))
+        counts = [len(self.questions)]
+        truncated = False
+        set_tc = False
+        for index, section in enumerate((self.answer, self.authority, self.additional)):
+            written = 0
+            for rrset in _rrsets(section) if not truncated else ():
+                mark = w.mark()
+                for rr in rrset:
+                    rr.to_wire(w)
+                if limit is not None and len(w) > limit:
+                    w.rollback(mark)
+                    truncated = True
+                    set_tc = index < 2
+                    break
+                written += len(rrset)
+            counts.append(written)
+        if opt is not None:
+            opt.to_wire(w)
+            counts[3] += 1
+        if set_tc:
+            w.patch_u16(2, self._header_word() | Flag.TC)
+        for i, count in enumerate(counts):
+            w.patch_u16(4 + 2 * i, count)
         return w.getvalue()
 
     @classmethod
