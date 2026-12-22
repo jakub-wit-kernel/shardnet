@@ -255,3 +255,58 @@ async def test_pipelined_flood_pauses_reading() -> None:
             assert (await client.response()).body == b"ok"
         await sender
         assert served == count
+
+
+async def test_expect_100_continue_when_handler_reads() -> None:
+    async with serve() as (_server, client):
+        await client.send(
+            b"PUT /u HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\n"
+            b"Content-Length: 4\r\n\r\n"
+        )
+        line = await asyncio.wait_for(client.reader.readuntil(b"\r\n\r\n"), 5)
+        assert line == b"HTTP/1.1 100 Continue\r\n\r\n"
+        await client.send(b"data")
+        r = await client.response()
+        assert r.body == b"PUT /u 4\ndata"
+        assert r.head.keep_alive
+
+
+async def test_expect_100_continue_rejected_without_reading() -> None:
+    async def handler(request: Request) -> Response:
+        return Response(b"no", status=401)
+
+    async with serve(handler) as (_server, client):
+        r = await client.request(
+            b"PUT / HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\n"
+            b"Content-Length: 4\r\n\r\n"
+        )
+        assert r.status == 401
+        assert r.interim == []
+        assert r.header("connection") == "close"
+
+
+async def test_late_body_is_discarded_for_keep_alive() -> None:
+    async def handler(request: Request) -> Response:
+        return Response(b"early")
+
+    async with serve(handler) as (_server, client):
+        r = await client.request(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabcde"
+        )
+        assert r.body == b"early"
+        assert r.head.keep_alive
+        r = await client.request(b"fghij" + get())
+        assert r.body == b"early"
+
+
+async def test_large_unread_body_closes() -> None:
+    async def handler(request: Request) -> Response:
+        return Response(b"early")
+
+    config = ServerConfig(discard_limit=100)
+    async with serve(handler, config) as (_server, client):
+        await client.send(
+            b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1000\r\n\r\n" + b"x" * 1000
+        )
+        data = await client.read_eof()
+        assert data.startswith(b"HTTP/1.1 200 OK")

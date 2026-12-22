@@ -69,6 +69,9 @@ class ServerConfig:
     max_requests: int = 1000
     """Requests served per connection before it is closed (0: no limit)."""
     max_pipelined: int = 64 * 1024
+    discard_limit: int = 64 * 1024
+    """Unread request body the server will read and drop to keep a
+    connection alive after the handler responded; more than this closes."""
     """Bytes of not-yet-served pipelined requests to buffer before reading
     from the socket pauses."""
     server_name: str | None = "shardnet"
@@ -251,10 +254,20 @@ class HttpConnection(asyncio.Protocol):
     async def _handle(self, head: RequestHead) -> bool:
         """Serve one request; return whether the connection stays open."""
         self.requests += 1
+        continue_sent = False
+
+        def send_continue() -> None:
+            # The handler wants the body: tell the client to send it.
+            nonlocal continue_sent
+            if head.expect_continue and not self._flow.closed:
+                continue_sent = True
+                self._write(b"HTTP/1.1 100 Continue\r\n\r\n")
+
         body = ByteStream(
             high_water=self._config.body_buffer,
             pause=self._pause_reading,
             resume=self._resume_reading,
+            on_first_wait=send_continue,
         )
         self._body = body
         self._body_error = None
@@ -269,11 +282,26 @@ class HttpConnection(asyncio.Protocol):
         keep_alive = keep_alive and not self._server.draining
         if limit and self.requests >= limit:
             keep_alive = False
+        if head.expect_continue and not continue_sent and not body.finished:
+            # RFC 9110 10.1.1: the client may never send the body we did
+            # not ask for, so the next message boundary is unknown.
+            keep_alive = False
         keep_alive = await self._write_response(request, response, keep_alive)
+        if keep_alive:
+            keep_alive = await self._discard_body(body)
         self._body = None
         self._cancel_body_timer()
-        # A body the handler ignored can be skipped if it fully arrived.
-        return keep_alive and body.finished and self._body_error is None
+        return keep_alive
+
+    async def _discard_body(self, body: ByteStream) -> bool:
+        """Skip whatever body the handler left unread, within limits."""
+        if self._body_error is not None:
+            return False
+        try:
+            await body.read_all(self._config.discard_limit)
+        except (HttpError, ConnectionError):
+            return False
+        return self._body_error is None
 
     async def _call_handler(self, request: Request) -> Response:
         try:
