@@ -66,6 +66,7 @@ from .pool import ConnectionPool
 from .ratelimit import retry_after
 from .retry import Attempt, Failure, may_retry
 from .state import GatewayState, Route
+from .tunnel import Tunnel
 from .upstream import (
     ConnectError,
     UpstreamConnection,
@@ -241,6 +242,8 @@ class _Call:
     chunked: bool
     hash_key: str | None
     scope: _Scope
+    upgrade: bool = False
+    """The client asked to switch protocols and the server can hand over."""
 
 
 class _Exchange:
@@ -331,6 +334,12 @@ class _Exchange:
         reusable = self.conn.finish() and complete
         self.pool.release(self.conn, reusable)
         self.endpoint.inflight -= 1
+
+    def detach(self) -> UpstreamConnection:
+        """Take the connection out of the pool's hands (it becomes a tunnel)."""
+        self.done = True
+        self.pool.detach(self.conn)
+        return self.conn
 
     async def abort(self) -> None:
         """Something broke: drop the connection."""
@@ -607,7 +616,13 @@ class Proxy:
             chunked=chunked,
             hash_key=key,
             scope=scope,
+            upgrade=request.upgrade is not None
+            and request.switch_protocols is not None,
         )
+        if call.upgrade:
+            # Hop-by-hop stripping removed these; an upgrade needs them back.
+            call.headers.set("Connection", "upgrade")
+            call.headers.set("Upgrade", request.headers.get("upgrade", ""))
         upstream.budget.record_request()
         tried: set[str] = set()
         retries = 0
@@ -705,6 +720,8 @@ class Proxy:
             await exchange.abort()
             raise self._attempt_error(exc, call, ep, reused) from None
         if head.status == 101:
+            if call.upgrade:
+                return await self._tunnel(call, exchange, head)
             await exchange.abort()
             raise GatewayError(502, f"upstream {name!r} switched protocols unasked")
         now = self._clock()
@@ -721,6 +738,38 @@ class Proxy:
             status=head.status,
             headers=self._response_headers(call.state, request, head),
         )
+
+    async def _tunnel(
+        self, call: _Call, exchange: _Exchange, head: ResponseHead
+    ) -> Response:
+        """Answer 101 to the client and copy bytes until either side is done."""
+        request = call.request
+        switch = request.switch_protocols
+        if switch is None:  # checked when the call was built
+            raise RuntimeError("the client connection cannot switch protocols")
+        headers = strip_hop_by_hop(head.headers)
+        headers.set("Connection", "Upgrade")
+        headers.set("Upgrade", head.headers.get("upgrade") or request.upgrade or "")
+        add_via(headers, head.version, call.state.config.via)
+        headers.set(REQUEST_ID_HEADER, call.scope.request_id)
+        endpoint = exchange.endpoint
+        tunnel = Tunnel(exchange.detach(), call.route.config.tunnel_idle_timeout)
+        try:
+            switch(headers, tunnel.attach)
+        except BaseException:
+            await tunnel.close()
+            endpoint.inflight -= 1
+            raise
+        if self._metrics is not None:
+            self._metrics.active_tunnels.inc()
+        try:
+            await tunnel.wait()
+        finally:
+            endpoint.inflight -= 1
+            if self._metrics is not None:
+                self._metrics.active_tunnels.dec()
+        # The server ignores this: the connection no longer speaks HTTP.
+        return Response(b"", status=101)
 
     def _attempt_error(
         self, exc: BaseException, call: _Call, ep: Endpoint, reused: bool

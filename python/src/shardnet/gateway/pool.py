@@ -89,6 +89,10 @@ class ConnectionPool:
         self.active -= 1
         conn.abort()
 
+    def detach(self, conn: UpstreamConnection) -> None:
+        """Forget a connection that now belongs to someone else (a tunnel)."""
+        self.active -= 1
+
     def sweep(self) -> int:
         """Close connections idle for longer than ``idle_timeout``."""
         now = self._clock()
