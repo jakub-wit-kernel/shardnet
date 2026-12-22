@@ -7,7 +7,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 from shardnet.runtime.config import RuntimeConfig
 from shardnet.runtime.handler import Handler
@@ -37,6 +37,37 @@ async def running_worker(handler: Handler, **cfg: Any) -> AsyncIterator[Worker]:
         yield worker
     finally:
         await worker.stop(cfg.get("drain", 1.0))
+
+
+class UdpClient(asyncio.DatagramProtocol):
+    """A connected UDP client that queues whatever it receives."""
+
+    def __init__(self) -> None:
+        self.received: asyncio.Queue[bytes] = asyncio.Queue()
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = cast(asyncio.DatagramTransport, transport)
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.received.put_nowait(data)
+
+    def send(self, data: bytes) -> None:
+        assert self.transport is not None
+        self.transport.sendto(data)
+
+    async def recv(self, within: float = 5.0) -> bytes:
+        return await asyncio.wait_for(self.received.get(), within)
+
+    def close(self) -> None:
+        if self.transport is not None:
+            self.transport.close()
+
+
+async def udp_client(port: int) -> UdpClient:
+    loop = asyncio.get_running_loop()
+    _, client = await loop.create_datagram_endpoint(UdpClient, remote_addr=(HOST, port))
+    return client
 
 
 async def connect(port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:

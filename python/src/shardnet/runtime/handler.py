@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 if TYPE_CHECKING:
     from .connection import Connection
+    from .udp import DatagramEndpoint
 
 __all__ = ["Handler", "HandlerSpec", "PeerAddress", "overrides", "resolve_handler"]
 
@@ -52,6 +53,15 @@ class Handler:
         ``conn.close()`` called from ``on_data``. While it runs,
         ``conn.send()`` raises and ``conn.close()`` does nothing.
         """
+
+    def on_datagram(
+        self, endpoint: DatagramEndpoint, data: bytes, addr: PeerAddress
+    ) -> None:
+        """A UDP datagram arrived; reply with ``endpoint.sendto(data, addr)``.
+
+        Required when UDP is enabled.
+        """
+        raise NotImplementedError
 
 
 HandlerSpec: TypeAlias = "Handler | Callable[[int], Handler]"

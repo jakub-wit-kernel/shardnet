@@ -21,13 +21,14 @@ from collections.abc import Callable
 
 from shardnet.common.errors import ConfigError
 from shardnet.common.log import get_logger
-from shardnet.common.netutil import bind_tcp
+from shardnet.common.netutil import bind_tcp, bind_udp
 
 from .config import RuntimeConfig
 from .connection import Connection
 from .handler import Handler, overrides
 from .shard import Shard
 from .stats import Stats
+from .udp import DatagramEndpoint
 
 __all__ = ["Worker"]
 
@@ -54,6 +55,8 @@ class Worker:
     ) -> None:
         if config.tcp_enabled and not overrides(handler, "on_data"):
             raise ConfigError("handler", "TCP is enabled but on_data is missing")
+        if config.udp_enabled and not overrides(handler, "on_datagram"):
+            raise ConfigError("handler", "UDP is enabled but on_datagram is missing")
         self.index = index
         self.config = config
         self.shard = Shard(index, handler, config, clock=clock)
@@ -62,6 +65,7 @@ class Worker:
         self._tcp_port = -1
         self._udp_port = -1
         self._server: asyncio.Server | None = None
+        self._udp: DatagramEndpoint | None = None
         self._started = False
         self._stopped = False
 
@@ -77,6 +81,11 @@ class Worker:
     def udp_port(self) -> int:
         """The bound UDP port, or -1 when UDP is disabled or not started."""
         return self._udp_port
+
+    @property
+    def udp(self) -> DatagramEndpoint | None:
+        """The UDP endpoint, for sending datagrams outside on_datagram."""
+        return self._udp
 
     @property
     def handler(self) -> Handler:
@@ -95,21 +104,21 @@ class Worker:
             raise RuntimeError("worker already started")
         self._started = True
         loop = asyncio.get_running_loop()
-        cfg = self.config
         try:
             if self._want_tcp >= 0:
-                sock = bind_tcp(cfg.host, self._want_tcp, backlog=cfg.backlog)
-                self._tcp_port = _port_of(sock)
-                # create_server() calls listen() again with its own backlog
-                # (100 by default), which would override ours.
-                self._server = await loop.create_server(
-                    self._new_connection, sock=sock, backlog=cfg.backlog
-                )
+                await self._start_tcp(loop)
+            if self._want_udp >= 0:
+                await self._start_udp(loop)
         except BaseException:
             await self._close_sockets()
             raise
         self.shard.start_timers(loop)
-        log.debug("worker %d serving tcp=%d", self.index, self._tcp_port)
+        log.debug(
+            "worker %d serving tcp=%d udp=%d",
+            self.index,
+            self._tcp_port,
+            self._udp_port,
+        )
 
     async def stop(self, drain: float = 0.0) -> None:
         """Stop accepting and close every connection. Idempotent."""
@@ -122,12 +131,41 @@ class Worker:
         self.shard.stop_timers()
         await self._wait_server_closed()
 
+    async def _start_tcp(self, loop: asyncio.AbstractEventLoop) -> None:
+        cfg = self.config
+        sock = bind_tcp(cfg.host, self._want_tcp, backlog=cfg.backlog)
+        try:
+            # create_server() calls listen() again with its own backlog
+            # (100 by default), which would override ours.
+            self._server = await loop.create_server(
+                self._new_connection, sock=sock, backlog=cfg.backlog
+            )
+        except BaseException:
+            sock.close()
+            raise
+        self._tcp_port = _port_of(sock)
+
+    async def _start_udp(self, loop: asyncio.AbstractEventLoop) -> None:
+        sock = bind_udp(self.config.host, self._want_udp)
+        endpoint = DatagramEndpoint(self.shard)
+        try:
+            await loop.create_datagram_endpoint(lambda: endpoint, sock=sock)
+        except BaseException:
+            sock.close()
+            raise
+        self._udp = endpoint
+        self._udp_port = _port_of(sock)
+
     def _new_connection(self) -> Connection:
         return Connection(self.shard)
 
     async def _close_sockets(self) -> None:
         if self._server is not None:
             self._server.close()
+        if self._udp is not None:
+            udp, self._udp = self._udp, None
+            udp.close()
+            await udp.wait_closed()
 
     async def _wait_server_closed(self) -> None:
         if self._server is not None:

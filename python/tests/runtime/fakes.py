@@ -17,6 +17,7 @@ from typing import Any
 
 from shardnet.runtime.connection import Connection
 from shardnet.runtime.handler import Handler, PeerAddress
+from shardnet.runtime.udp import DatagramEndpoint
 
 
 class FakeTransport(asyncio.Transport):
@@ -159,6 +160,12 @@ class RecordingHandler(Handler):
 
     def on_close(self, conn: Connection) -> None:
         self.events.append(("close", conn.id))
+
+    def on_datagram(
+        self, endpoint: DatagramEndpoint, data: bytes, addr: PeerAddress
+    ) -> None:
+        self.datagrams.append((data, addr))
+        endpoint.sendto(data, addr)
 
     def closes(self) -> int:
         return sum(1 for name, _ in self.events if name == "close")
