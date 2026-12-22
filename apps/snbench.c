@@ -85,25 +85,32 @@ static int fcntl_nonblock(int fd)
 	int fl = fcntl(fd, F_GETFL);
 
 	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+		int err = errno;
+
 		close(fd);
-		return -1;
+		return -err;
 	}
 	return fd;
 }
 
+/* Connected socket, or -errno. */
 static int open_conn(const struct opts *o)
 {
 	struct sockaddr_in a = { .sin_family = AF_INET,
 				 .sin_port = htons((uint16_t)o->port) };
-	int one = 1;
-	int fd = socket(AF_INET, (o->udp ? SOCK_DGRAM : SOCK_STREAM) |
-				 SOCK_CLOEXEC, 0);
+	int one = 1, err;
+	int fd;
 
-	if (fd < 0 || inet_pton(AF_INET, o->host, &a.sin_addr) != 1 ||
-	    connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-		if (fd >= 0)
-			close(fd);
-		return -1;
+	if (inet_pton(AF_INET, o->host, &a.sin_addr) != 1)
+		return -EINVAL;
+	fd = socket(AF_INET, (o->udp ? SOCK_DGRAM : SOCK_STREAM) |
+			     SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -errno;
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		err = errno;
+		close(fd);
+		return -err;
 	}
 	if (!o->udp)
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -225,14 +232,17 @@ static void *bench_thread(void *arg)
 		goto out;
 	}
 	memset(req, 'r', o->size);
+	for (int i = 0; i < t->n; i++)
+		cs[i].fd = -1;
 	for (int i = 0; i < t->n; i++) {
 		struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &cs[i] };
+		int fd = open_conn(o);
 
-		cs[i].fd = open_conn(o);
-		if (cs[i].fd < 0) {
-			t->setup_err = errno ? errno : ECONNREFUSED;
+		if (fd < 0) {
+			t->setup_err = -fd;
 			goto out;
 		}
+		cs[i].fd = fd;
 		epoll_ctl(ep, EPOLL_CTL_ADD, cs[i].fd, &ev);
 		if (o->udp)
 			udp_send(&cs[i], o, req);
@@ -278,7 +288,7 @@ static void *bench_thread(void *arg)
 	}
 out:
 	for (int i = 0; cs && i < t->n; i++)
-		if (cs[i].fd > 0)
+		if (cs[i].fd >= 0)
 			close(cs[i].fd);
 	if (ep >= 0)
 		close(ep);
@@ -351,12 +361,26 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	ts = calloc((size_t)o.threads, sizeof(*ts));
+	if (!ts) {
+		fprintf(stderr, "out of memory\n");
+		return 1;
+	}
 	for (int i = 0, first = 0; i < o.threads; i++) {
 		int n = o.conns / o.threads + (i < o.conns % o.threads);
+		int err;
 
 		ts[i] = (struct bthread){ .o = &o, .first = first, .n = n };
 		first += n;
-		pthread_create(&ts[i].th, NULL, bench_thread, &ts[i]);
+		err = pthread_create(&ts[i].th, NULL, bench_thread, &ts[i]);
+		if (err) {
+			/* Stop the threads already running before giving up. */
+			fprintf(stderr, "pthread_create: %s\n", strerror(err));
+			__atomic_store_n(&g_phase, DONE, __ATOMIC_RELAXED);
+			while (i-- > 0)
+				pthread_join(ts[i].th, NULL);
+			free(ts);
+			return 1;
+		}
 	}
 	sleep_s(o.warmup);
 	__atomic_store_n(&g_phase, MEASURE, __ATOMIC_RELAXED);
@@ -367,13 +391,23 @@ int main(int argc, char **argv)
 	double secs = (double)(now_ns() - t0) / 1e9;
 
 	sn_hist_init(&all);
-	for (int i = 0; i < o.threads; i++) {
+	int setup_failed = 0;
+
+	/* Join every thread before reporting, so none outlives main(). */
+	for (int i = 0; i < o.threads; i++)
 		pthread_join(ts[i].th, NULL);
+	for (int i = 0; i < o.threads; i++) {
 		if (ts[i].setup_err) {
 			fprintf(stderr, "thread %d: setup failed: %s\n", i,
 				strerror(ts[i].setup_err));
-			return 1;
+			setup_failed = 1;
 		}
+	}
+	if (setup_failed) {
+		free(ts);
+		return 1;
+	}
+	for (int i = 0; i < o.threads; i++) {
 		sn_hist_merge(&all, &ts[i].hist);
 		done += ts[i].done;
 		errors += ts[i].errors;
