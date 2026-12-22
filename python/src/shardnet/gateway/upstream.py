@@ -107,12 +107,10 @@ class UpstreamConnection(asyncio.Protocol):
         loop = asyncio.get_running_loop()
         key = format_address(host, port)
         try:
-            _, protocol = await asyncio.wait_for(
-                loop.create_connection(
+            async with asyncio.timeout(connect_timeout):
+                _, protocol = await loop.create_connection(
                     lambda: cls(key, body_buffer=body_buffer), host, port
-                ),
-                connect_timeout,
-            )
+                )
         except TimeoutError:
             raise ConnectError(
                 f"connecting to {key} timed out after {connect_timeout:g}s",

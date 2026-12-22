@@ -57,7 +57,10 @@ class ConcurrencyLimiter:
         waiter = asyncio.get_running_loop().create_future()
         self._waiters.append(waiter)
         try:
-            await asyncio.wait_for(asyncio.shield(waiter), self.timeout)
+            # Not wait_for: on Python 3.11 it can swallow a cancellation
+            # that races with the result, leaving a cancelled task running.
+            async with asyncio.timeout(self.timeout):
+                await asyncio.shield(waiter)
         except BaseException as exc:
             if waiter.done():
                 # release() handed us the slot just as we gave up: pass it on.

@@ -422,7 +422,8 @@ class _ResponseBody:
     async def __anext__(self) -> bytes:
         self._cancel_watchdog()
         try:
-            chunk = await asyncio.wait_for(self._body.read(), self._read_timeout)
+            async with asyncio.timeout(self._read_timeout):
+                chunk = await self._body.read()
         except TimeoutError:
             await self._close(ok=False)
             raise _BodyAbortedError("upstream response body stalled") from None
